@@ -238,7 +238,8 @@ footer p { margin: 0 0 6px; }
       <li><b>04</b>Radial profiles and SNCR</li>
       <li><b>05</b>Pool cells, compare conditions</li>
     </ol>
-    <p>Click a box to see how it is computed. Its inputs light up in blue and the boxes that use it in orange. Red IDs such as <span class="mono" style="color:var(--weak)">A2</span> are weak points written up on the <a href="https://claude.ai/artifact/V5iWJv6CrQ9K3Gbxvb51mB" target="_blank" rel="noopener">Nanodomain Calibration Pipeline</a> page, which this chart accompanies.</p>
+    <p>Click a box to see how it is computed. Its inputs light up in blue and the boxes that use it in orange. Red IDs such as <span class="mono" style="color:var(--weak)">A3</span> are weak points written up on the <a href="https://claude.ai/artifact/V5iWJv6CrQ9K3Gbxvb51mB" target="_blank" rel="noopener">Nanodomain Calibration Pipeline</a> page, which this chart accompanies.</p>
+    <p>That page describes the October simulation. Step 2b has since been rewritten, and this chart follows the current code. A2 (domains √2 too wide) and A4 (too many, too small domains when noise is present) are addressed by the rewrite and no longer marked. A1 (overlapping domains) is still marked because no calibration has been run with the new simulation yet.</p>
   </header>
 
   <div class="toolbar">
@@ -261,19 +262,20 @@ footer p { margin: 0 0 6px; }
 
   <section class="list" id="list">
     <h2>Every step</h2>
-    <p>The same boxes as the chart, grouped by stage. Order within a stage follows the dependencies. Code links open the file at commit 740d91b; each card also says where the function lives after the October module split.</p>
+    <p>The same boxes as the chart, grouped by stage. Order within a stage follows the dependencies. Code links open the file at commit cc69868.</p>
     <div id="list-body"></div>
   </section>
 
   <footer>
-    <p>Built 21 Oct 2026 from the Nanodomain Calibration Pipeline page (15 Oct), the earlier versions of this chart (19 and 21 Oct), and a reading of hmt_v3 and the five driver scripts. The pipeline page only outlines steps 04 and 05; those boxes come from the driver code. The numbers are what the code does, not measurements from a run.</p>
-    <p>Line references are at commit 740d91b, the version the pipeline page describes. Since then <code>simulate.py</code> has been split into <code>measure</code>, <code>simulate</code>, <code>calibrate</code> and <code>export</code> (not yet committed); each box names the new location too.</p>
+    <p>Built 21 Oct 2026 from the Nanodomain Calibration Pipeline page (15 Oct) and a reading of hmt_v3 and the five driver scripts. Updated 1 Dec 2026 to match the code at commit cc69868: step 2b now follows the three-level simulation (bursts, nanodomains, their arrangement) and the local-density noise fit, and nucleolus detection has its own box.</p>
+    <p>The numbers are what the code does, not measurements from a run. The calibrations stored in <code>analysis_output/</code> (23 Nov) were made with the earlier hand-set domain scales of 200 and 250 nm, not with the simulation shown here.</p>
+    <p>Line references are at commit cc69868.</p>
   </footer>
 </div>
 
 <script>
 (function () {
-  const BASE = "https://github.com/grabad/hmt_v2/blob/740d91b227c8469e002fa1c29ab89afb83923622/";
+  const BASE = "https://github.com/grabad/hmt_v2/blob/cc69868781ce0d70823e5e96ff096fc52bb6ec98/";
   const PIPE = "https://claude.ai/artifact/V5iWJv6CrQ9K3Gbxvb51mB";
   const STAGES = {
     input:   { name: "Inputs", short: "Input", color: "var(--s-input)" },
@@ -334,199 +336,210 @@ footer p { margin: 0 0 6px; }
   ];
 
   // deps: [id] drawn · [id, "opt"] dashed · [id, "ref"] named in the box, not drawn · [id, null, label] labelled
-  // code: fn = function, at = path#Lline at 740d91b, now = location after the module split (omitted when unchanged)
+  // code: fn = function, at = path#Lline at cc69868
   const NODES = [
     { id: "RAW", stage: "input", sec: "in", c: 1.5, r: 0, title: "RainbowSTORM exports", sub: "<cell_id>_me3.csv + <cell_id>_ac.csv",
       calc: "DATA_DIR (default raw_data/) holds one pair of files per cell, already split by spectral classification. Columns used: x [nm], y [nm], z [nm]; step 03 also keeps id, frame, uncertainty [nm] and centroid [nm] when present. The *_comb.csv exports are never read.",
-      code: { fn: "DATA_DIR", at: "drivers/config.py" }, deps: [] },
+      code: { fn: "DATA_DIR", at: "drivers/config.py#L30" }, deps: [] },
     { id: "CFG", stage: "input", sec: "params", c: 3.5, r: 0, title: "Config", sub: "drivers/config.py, one file for every step", tag: "settings",
-      calc: "01: AXIAL_PADDING_NM 1 · MASK_BIN_NM 50 · MASK_SIGMA 4 · MASK_THRESH auto (MASK_AUTO_FACTOR 0.5, MASK_THRESH_OVERRIDES per cell) · MASK_AREA_WARN_UM2 30–600 · N_CONTOUR_BANDS 100 · CONDITION_PATTERNS (act → ActD, else NT) · EXCLUDE_CELLS.\n02: CALIBRATION_MODE per_condition · DOMAIN_SCALE_NM 200 (me3), 250 (ac) · NOISE_FRACTION None (estimated) · SEED_PLACEMENT thomas · CROP_SIZE_NM 5000, CROP_MIN_INSIDE 0.95 · DENSITY_FRACTIONS 1.0, 0.9 … 0.1 · MIN_SAMPLES_RANGE 5, 10 … 70 · SIZE_COST_THRESHOLD_NM 50 · SIZE_PERCENTILE 75 · USE_Z True · RANDOM_SEED 0.\n03: MIN_EPS_NM 10 · MIN_MIN_SAMPLES 3 · EXTRAPOLATION_TOLERANCE 0.05.\n04: SNCR_RADII_NM 10, 20 … 300 · SNCR_NEIGHBORS nanodomains and localizations · SNCR_PRIMARY localizations · SNCR_SUMMARY mean_ratio · SNCR_USE_Z False · SNCR_FIT_MAX_NM 200.\n05: CONDITION_ORDER NT, ActD (NT is the reference).\n--quick writes to analysis_output_quick/ with a 3 µm crop, fractions 1.0, 0.8 … 0.2 and min_samples 5, 15, 25, 35.",
+      calc: "01: AXIAL_PADDING_NM 1 · MASK_BIN_NM 50 · MASK_SIGMA 4 · MASK_THRESH auto (MASK_AUTO_FACTOR 0.5, MASK_THRESH_OVERRIDES per cell) · MASK_AREA_WARN_UM2 30–600 · N_CONTOUR_BANDS 100 · NUCLEOLUS_REL_DENSITY 0.2 · NUCLEOLUS_MIN_AREA_UM2 0.25 · NUCLEOLUS_WARN_FRAC 0.25 · CONDITION_PATTERNS (act → ActD, else NT) · EXCLUDE_CELLS.\n02: CALIBRATION_MODE per_condition · DOMAIN_SCALE_NM None for both marks (read from the RDF; a number gives the earlier hand-set model) · NOISE_FRACTION None (fitted on local density) · SEED_PLACEMENT thomas · EXCLUDE_NUCLEOLI True · CROP_SIZE_NM 5000, CROP_MIN_INSIDE 0.95 · DENSITY_FRACTIONS 1.0, 0.9 … 0.1 · MIN_SAMPLES_RANGE 5, 10 … 70 · SIZE_COST_THRESHOLD_NM 50 · SIZE_PERCENTILE 75 · USE_Z True · RANDOM_SEED 0.\n03: MIN_EPS_NM 10 · MIN_MIN_SAMPLES 3 · EXTRAPOLATION_TOLERANCE 0.05.\n04: RADIAL_MIN_CHROMATIN_PX 20 · SNCR_RADII_NM 10, 20 … 300 · SNCR_NEIGHBORS nanodomains and localizations · SNCR_PRIMARY localizations · SNCR_SUMMARY mean_ratio · SNCR_USE_Z False · SNCR_FIT_MAX_NM 200.\n05: CONDITION_ORDER NT, ActD (NT is the reference).\nEXCLUDE_NUCLEOLI is one switch for every step: nucleoli are empty space in the simulation, and densities and radial profiles are per chromatin area.\n--quick writes to analysis_output_quick/ with a 3 µm crop, fractions 1.0, 0.8 … 0.2 and min_samples 5, 15, 25, 35.",
       code: { fn: "config", at: "drivers/config.py" }, deps: [] },
 
     { id: "Q1", stage: "prep", sec: "01", c: 2.5, r: 1, title: "Cells and conditions", sub: "pair files by cell_id · condition from the name",
-      calc: "discover_cells pairs every <cell_id>_me3.csv with its <cell_id>_ac.csv. An me3 file without a partner is skipped with a warning; cells in EXCLUDE_CELLS are dropped. The condition is the first CONDITION_PATTERNS entry whose regex is found in the cell_id (case-insensitive): a name containing act is ActD, everything else NT. manifest.csv lists every discovered cell and is what the later steps read.",
+      calc: "discover_cells pairs every <cell_id>_me3.csv with its <cell_id>_ac.csv. An me3 file without a partner is skipped with a warning; cells in EXCLUDE_CELLS are dropped. The condition is the first CONDITION_PATTERNS entry whose regex is found in the cell_id (case-insensitive): a name containing act is ActD, everything else NT. manifest.csv lists every discovered cell, even when --cells ran a subset, and is what the later steps read.",
       code: { fn: "discover_cells", at: "drivers/common.py#L93" }, deps: [["RAW"], ["CFG"]] },
     { id: "Q2", stage: "prep", sec: "01", c: 2.5, r: 2, title: "Axial filter", sub: "drop z within 1 nm of either end, per mark",
       calc: "filter_axial keeps localizations with min(z) + 1 < z < max(z) − 1 nm, separately for each mark (AXIAL_PADDING_NM). This removes fits that piled up at the ends of the axial range.",
-      code: { fn: "filter_axial", at: "hmt_v3/preprocess.py#L31", now: "hmt_v3/preprocess.py:47" }, deps: [["Q1"]] },
+      code: { fn: "filter_axial", at: "hmt_v3/preprocess.py#L51" }, deps: [["Q1"]] },
     { id: "Q3", stage: "prep", sec: "01", c: 1, r: 3, title: "Mask threshold", sub: "0.5 × Otsu of the smoothed density",
       calc: "auto_mask_threshold pools both marks, bins them into 50 nm pixels and smooths the counts with a Gaussian of σ = 4 px (200 nm). It computes the Otsu threshold over pixels whose smoothed value is above 0.05, which ignores empty field of view, and returns 0.5 × Otsu. A per-cell value in MASK_THRESH_OVERRIDES takes precedence.\nA fixed threshold (the old notebooks used 2) only fits cells of similar density; on sparse ActD cells it kept just the heterochromatin rim and dropped 45–80 % of localizations.",
-      code: { fn: "auto_mask_threshold", at: "hmt_v3/preprocess.py#L73", now: "hmt_v3/preprocess.py:99" }, deps: [["Q2"], ["CFG", "ref"]] },
+      code: { fn: "auto_mask_threshold", at: "hmt_v3/preprocess.py#L103" }, deps: [["Q2"], ["CFG", "ref"]] },
     { id: "Q5", stage: "prep", sec: "01", c: 4, r: 3, title: "Mask origin", sub: "min x, y of the filtered data before masking",
       calc: "mask_origin returns the (x_min, y_min) of the pooled data before masking, which is the corner of the pixel grid. Every later function that maps a localization to a pixel or band needs this exact origin; the masked data's minimum is larger and would shift points into the wrong bands.",
-      code: { fn: "mask_origin", at: "hmt_v3/preprocess.py#L46", now: "hmt_v3/preprocess.py:69" }, deps: [["Q2"]] },
+      code: { fn: "mask_origin", at: "hmt_v3/preprocess.py#L73" }, deps: [["Q2"]] },
     { id: "Q4", stage: "prep", sec: "01", c: 1, r: 4, title: "Nucleus mask", sub: "threshold, fill holes, keep the largest region",
-      calc: "binarize_nucleus builds the same smoothed map, keeps pixels above the threshold, fills holes (so nucleoli and other gaps become part of the mask) and keeps the single largest connected region. Localizations outside the mask are dropped.
-detect_nucleoli then finds the nucleoli again inside the filled mask: enclosed regions at least 0.25 µm² where the smoothed density of both marks together is below 0.2 × the nucleus median. With EXCLUDE_NUCLEOLI (the default) every later step treats them as empty space: the simulation leaves them empty, densities are per chromatin area (mask minus nucleoli) and radial profiles per chromatin pixel. The bands still follow the envelope.",
-      code: { fn: "binarize_nucleus", at: "hmt_v3/preprocess.py#L116", now: "hmt_v3/preprocess.py:143" }, deps: [["Q3"], ["Q2", "ref"]] },
+      calc: "binarize_nucleus builds the same smoothed map, keeps pixels above the threshold, fills holes (so nucleoli and other gaps become part of the mask) and keeps the single largest connected region. Localizations outside the mask are dropped. Filling the holes makes the radial bands follow the nuclear envelope; the nucleoli are found again in Q9.",
+      code: { fn: "binarize_nucleus", at: "hmt_v3/preprocess.py#L147" }, deps: [["Q3"], ["Q2", "ref"]] },
+    { id: "Q9", stage: "prep", sec: "01", c: 3, r: 4, title: "Nucleoli", sub: "enclosed regions below 0.2 × the median density",
+      calc: "detect_nucleoli pools both marks' masked localizations on the mask grid and smooths them as for the mask. A pixel is empty if its smoothed density is below 0.2 × the median inside the mask (NUCLEOLUS_REL_DENSITY). A connected empty region is a nucleolus if it is at least 0.25 µm² and enclosed by the nucleus; one touching the outside of the mask is a notch in the outline. Both marks are pooled because a region empty of one mark only is chromatin.\nThe cut is relative to the cell's own density, not the mask threshold: in ActD cells with a dense rim the mask threshold sits above half the median, and the holes below it are sparse chromatin.\nWith EXCLUDE_NUCLEOLI (the default) every later step treats nucleoli as empty space. The log warns when they cover more than 25 % of the mask.",
+      code: { fn: "detect_nucleoli", at: "hmt_v3/preprocess.py#L311" }, deps: [["Q4"], ["Q5", "ref"], ["CFG", "ref"]] },
     { id: "Q6", stage: "prep", sec: "01", c: 1, r: 5, title: "Radial bands", sub: "100 equal-distance bands, 0 = core … 99 = rim",
-      calc: "create_radial_contours computes each mask pixel's distance to the nearest pixel outside the mask, splits 0 to the largest distance into 100 equal-width intervals, and numbers them 0 = core … 99 = rim, −1 = outside. The bands are equal in distance, not area, so core bands hold far fewer pixels than rim bands.\nAt 740d91b the numbering hard-codes 100 − band, so N_CONTOUR_BANDS must stay 100; the reorganized code uses num_bands.",
-      code: { fn: "create_radial_contours", at: "hmt_v3/preprocess.py#L245", now: "hmt_v3/preprocess.py:241" }, deps: [["Q4"]] },
+      calc: "create_radial_contours computes each mask pixel's distance to the nearest pixel outside the mask, splits 0 to the largest distance into 100 equal-width intervals, and numbers them 0 = core … 99 = rim, −1 = outside. The bands are equal in distance, not area, so core bands hold far fewer pixels than rim bands. A nucleus whose deepest pixel is fewer than 100 pixels from the edge leaves some bands without pixels.\nThe bands are built on the filled mask. Steps that exclude nucleoli set the nucleolar pixels to −1 (exclude_nucleoli) and leave every other pixel's band as it is.",
+      code: { fn: "create_radial_contours", at: "hmt_v3/preprocess.py#L245" }, deps: [["Q4"]] },
     { id: "Q7", stage: "prep", sec: "01", c: 3, r: 5, title: "Density per mark", sub: "masked localizations ÷ chromatin area",
-      calc: "Chromatin area = (mask pixels − nucleolar pixels) × 50² nm². For each mark, density = its masked localizations, noise included, ÷ chromatin area (÷ the whole mask area with EXCLUDE_NUCLEOLI = False; preprocess.json keeps both). This one definition is used everywhere: to choose the calibration source (2a), to measure the crop and fractions (2c–2d), and to read parameters off the curves (03). The log warns when a mask area falls outside 30–600 µm².",
-      code: { fn: "preprocess_cell", at: "drivers/01_preprocess.py#L49" }, deps: [["Q4"]] },
+      calc: "Chromatin area = (mask pixels − nucleolar pixels) × 50² nm². For each mark, preprocess.json stores two densities: masked localizations, noise included, ÷ chromatin area and ÷ the whole mask area. With EXCLUDE_NUCLEOLI the chromatin one is used everywhere: to choose the calibration source (2a), to measure the crop and fractions (2c–2d), and to read parameters off the curves (03). The log warns when a mask area falls outside 30–600 µm².",
+      code: { fn: "preprocess_cell", at: "drivers/01_preprocess.py#L81" }, deps: [["Q9"], ["Q4", "ref"]] },
     { id: "Q8", stage: "output", sec: "01", c: 2.5, r: 6, title: "Per-cell files", sub: "masked parquet · mask.npz · preprocess.json · QC",
-      calc: "cells/<cell_id>/: me3_masked.parquet and ac_masked.parquet (the masked localizations), mask.npz (mask, bands, nucleoli, origin, pixel size, mask and chromatin area), preprocess.json (counts before and after masking, mask, nucleolar and chromatin area, density per mark, me3:ac ratio), qc_mask.png, qc_contours.png and qc_nucleoli.png.\nCheck qc_mask.png for every cell: the mask should cover the whole nucleus, include no neighbouring cell and keep the rim.",
-      code: { fn: "preprocess_cell", at: "drivers/01_preprocess.py#L52" }, deps: [["Q6"], ["Q7"], ["Q5", "ref"]] },
+      calc: "cells/<cell_id>/: me3_masked.parquet and ac_masked.parquet (the masked localizations), mask.npz (mask, bands, nucleoli, origin, pixel size, mask and chromatin area), preprocess.json (mask threshold, counts before and after masking, number of nucleoli, mask, nucleolar and chromatin area, nucleolar fraction, both densities per mark, me3:ac ratio), qc_mask.png, qc_contours.png and qc_nucleoli.png.\nCheck qc_mask.png for every cell: the mask should cover the whole nucleus, include no neighbouring cell and keep the rim. In qc_nucleoli.png the outlines should sit on empty nucleoli, not on sparse chromatin.",
+      code: { fn: "preprocess_cell", at: "drivers/01_preprocess.py#L66" }, deps: [["Q6"], ["Q7"], ["Q5", "ref"], ["Q9", "ref"]] },
 
     { id: "SRC", stage: "input", sec: "2a", c: 2.5, r: 7, title: "Calibration source", sub: "densest cell per condition, one mark at a time",
-      calc: "calibration_sources ranks cells by total density (me3 + ac, from preprocess.json).\nper_condition (default): the densest cell of each condition, so NT and ActD each get their own calibration. per_cell: every cell on itself. pooled: the densest cell overall.\nThe same cell serves both marks. Each (source, mark) pair gets the random seed RANDOM_SEED + 100·i + j. Starting from the densest cell lets the thinning in 2d reach every other cell's density.",
-      code: { fn: "calibration_sources", at: "drivers/02_calibrate.py#L37" }, deps: [["Q8"], ["CFG", "ref"]], weak: ["B8"] },
+      calc: "calibration_sources ranks cells by total density (me3 + ac from preprocess.json, per chromatin area with EXCLUDE_NUCLEOLI), always over every cell in the manifest.\nper_condition (default): the densest cell of each condition, so NT and ActD each get their own calibration. per_cell: every cell on itself. pooled: the densest cell overall.\nThe same cell serves both marks. Each (source, mark) pair gets the random seed RANDOM_SEED + 100·i + j, which seeds both NumPy's global state and the generator passed to generate_nucleus. Starting from the densest cell lets the thinning in 2d reach every other cell's density.",
+      code: { fn: "calibration_sources", at: "drivers/02_calibrate.py#L42" }, deps: [["Q8"], ["CFG", "ref"]], weak: ["B8"] },
 
     { id: "M1", stage: "measure", sec: "2b", c: 0, r: 8, title: "Radial profile", sub: "localizations ÷ pixels in each band",
       calc: "For each of the 100 radial bands: the number of the mark's localizations in the band divided by the number of chromatin pixels in the band (its mask pixels minus any nucleolar ones), so a band crossing a nucleolus isn't diluted by it.",
-      code: { fn: "extract_radial_density_profile", at: "hmt_v3/simulate.py#L119", now: "hmt_v3/measure.py:31" }, deps: [["SRC"]] },
+      code: { fn: "extract_radial_density_profile", at: "hmt_v3/measure.py#L31" }, deps: [["SRC"]] },
     { id: "M2", stage: "measure", sec: "2b", c: 1, r: 8, title: "RDF", sub: "2D neighbours in 10 nm rings, background removed",
-      calc: "For every localization, count 2D neighbours in 10 nm rings out to 500 nm, divide by ring area, and average over all localizations. Subtract the mean of the outer five rings (460–500 nm) and set negatives to 0.",
-      code: { fn: "extract_empirical_parameters", at: "hmt_v3/simulate.py#L160", now: "hmt_v3/measure.py:74" }, deps: [["SRC"]], weak: ["A2"] },
+      calc: "For every localization, count 2D neighbours in 10 nm rings out to 500 nm, divide by ring area, and average over all localizations. Subtract the mean of the outer five rings (460–500 nm) and set negatives to 0.\nThe RDF is a pair statistic: the distance between two localizations of one domain, √2 wider than their distance from the domain's centre. The simulation now divides sampled distances by √2 (B).",
+      code: { fn: "extract_empirical_parameters", at: "hmt_v3/measure.py#L74" }, deps: [["SRC"]] },
     { id: "M3", stage: "measure", sec: "2b", c: 2, r: 8, title: "ADF", sub: "|Δz| of all pairs within 500 nm in 3D",
       calc: "Histogram, in 10 nm bins from 0 to 500 nm, of |Δz| for every pair of localizations within 500 nm of each other in 3D. No normalization and no background subtraction.",
-      code: { fn: "extract_empirical_parameters", at: "hmt_v3/simulate.py#L160", now: "hmt_v3/measure.py:74" }, deps: [["SRC"]], weak: ["A3"] },
+      code: { fn: "extract_empirical_parameters", at: "hmt_v3/measure.py#L74" }, deps: [["SRC"]], weak: ["A3"] },
     { id: "M4", stage: "measure", sec: "2b", c: 3, r: 8, title: "z pools", sub: "real z values grouped by band",
       calc: "Real z values grouped by the band each localization's xy falls in. Bands with fewer than 20 points use the whole-nucleus pool instead.",
-      code: { fn: "build_z_band_pools", at: "hmt_v3/simulate.py#L48", now: "hmt_v3/simulate.py:41" }, deps: [["SRC"]] },
+      code: { fn: "build_z_band_pools", at: "hmt_v3/simulate.py#L50" }, deps: [["SRC"]] },
     { id: "M5", stage: "measure", sec: "2b", c: 4, r: 8, title: "Pair correlation", sub: "Ripley's K → L(r), g(r), 20 nm steps",
-      calc: "Ripley's K out to 500 nm in 20 nm steps, edge-corrected per point by the fraction of its search disk inside the window: the mask minus the nucleoli, so their empty space doesn't read as clustering. Removing localizations at random, as weaker labelling does, leaves K, L and g unchanged on average, which is why the simulation is built on them.",
+      calc: "Ripley's K out to 500 nm in 20 nm steps, edge-corrected per point by the fraction of its search disk inside the window: the mask minus the nucleoli, so their empty space doesn't read as clustering. The fraction is normalized by the pixelated disk's own area, and points outside the window are left out as centres and as neighbours. Removing localizations at random, as weaker labelling does, leaves K, L and g unchanged on average, which is why the simulation is built on them.",
       eq: "L(r) = √(K/π)\ng(r) = (dK/dr) ÷ 2πr",
-      code: { fn: "measure_pair_correlation", at: "hmt_v3/simulate.py#L1808", now: "hmt_v3/measure.py:213" }, deps: [["SRC"]] },
+      code: { fn: "measure_pair_correlation", at: "hmt_v3/measure.py#L261" }, deps: [["SRC"]] },
 
-    { id: "D1", stage: "derive", sec: "2b", c: 3, r: 9, title: "r_domain", sub: "domain scale: 200 nm (me3), 250 nm (ac)",
-      calc: "Taken from DOMAIN_SCALE_NM. Only if that is None is it estimated as the first r where g(r) ≤ 1, which tends to underestimate.",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2205", now: "hmt_v3/simulate.py:622" }, deps: [["CFG", "ref"], ["M5", "opt"]], weak: ["A1"] },
-    { id: "D1b", stage: "derive", sec: "2b", c: 5, r: 9, title: "n_domains_g", sub: "cross-check count from g(r)", tag: "logged", dashed: true,
-      calc: "A domain count estimated from g(r), for comparison only. It is logged and stored but not used.",
-      eq: "κ = 1 / ∫₀^r_domain (g(r) − 1)·2πr dr\nn_domains_g = κ × chromatin area",
-      code: { fn: "estimate_n_domains_from_g", at: "hmt_v3/simulate.py#L1895", now: "hmt_v3/measure.py:300" }, deps: [["M5"], ["D1"], ["SRC", "ref"]] },
-    { id: "D2", stage: "derive", sec: "2b", c: 1, r: 10, title: "rdf_dom", sub: "RDF with rings beyond r_domain set to 0",
-      calc: "The RDF truncated at r_domain. Beyond that radius the neighbour signal reflects how domains are arranged, not the shape of one domain.",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2213", now: "hmt_v3/simulate.py:630" }, deps: [["M2"], ["D1"]] },
-    { id: "D7", stage: "derive", sec: "2b", c: 4, r: 10, title: "min_dist", sub: "minimum seed spacing", tag: "inhibition only", dashed: true,
+    { id: "D0", stage: "derive", sec: "2b", c: 4, r: 9, title: "Two-scale fit of g(r)", sub: "burst (tens of nm) + nanodomain (~100 nm)",
+      calc: "g(r) decays over two scales, and the measured RDF holds both. g(r) out to 500 nm is fitted with two Gaussian components plus a constant offset. The narrow one (σ between 3 and 80 nm) is the burst scale: one labelled target detected several times (repeated blinking, several fluorophores per antibody), not a nanodomain. The broad one (σ of 80 nm or more) is the nanodomain scale. The offset absorbs correlation on longer scales.\nThe fit is used only to divide the measured RDF between the two scales (D2) and to take both off the long-range g(r) (D9). It is skipped when DOMAIN_SCALE_NM is a number.",
+      eq: "g(r) = 1 + a_b·e^(−r²/4σ_b²) + a_d·e^(−r²/4σ_d²) + offset",
+      code: { fn: "fit_two_scale_g", at: "hmt_v3/measure.py#L632" }, deps: [["M5"]] },
+    { id: "D2", stage: "derive", sec: "2b", c: 1, r: 10, title: "RDF split", sub: "each ring shared between burst and nanodomain",
+      calc: "Each 10 nm ring of the RDF is divided in proportion to the two fitted components at that radius; the broad one first has the mean of its outer five rings subtracted, as was done to the RDF. rdf_dom = RDF × share and rdf_burst = RDF × (1 − share). Both parts are still the measured curve, not the fit. rdf_dom is then set to 0 beyond the domain scale (D1).\nWith a hand-set DOMAIN_SCALE_NM there is no split: rdf_dom is the whole RDF out to that radius, which counts the nanodomain-scale clustering twice once the seeds are also clustered.",
+      eq: "share = broad ÷ (narrow + broad)",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L858" }, deps: [["M2"], ["D0"]] },
+    { id: "D9", stage: "derive", sec: "2b", c: 5, r: 10, title: "Arrangement g(r)", sub: "g to 1.5 µm minus both fitted components",
+      calc: "How nanodomains are arranged relative to each other. g(r) is measured again out to 1.5 µm in 50 nm steps, on a random subsample of at most 30,000 localizations (g does not depend on labelling density), and the two fitted Gaussian components are subtracted. What is left is the clustering beyond the nanodomain scale, which the Thomas fit (S1) uses.\nWith a hand-set DOMAIN_SCALE_NM the plain 500 nm g(r) is used instead.",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L884" }, deps: [["D0"], ["M5", "ref"], ["SRC", "ref"]] },
+    { id: "D8", stage: "derive", sec: "2b", c: 0, r: 11, title: "Burst size", sub: "Σ rdf_burst × ring area",
+      calc: "The mean number of other localizations in a localization's own burst. Nanodomain and background localizations come in bursts of the same size. If it is below 0.2 there is no burst level worth modelling: the burst part is folded back into rdf_dom and every localization is placed singly.",
+      eq: "burst size = Σᵢ rdf_burst[i] × ring_area[i]",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L879" }, deps: [["D2"]] },
+    { id: "D1", stage: "derive", sec: "2b", c: 2, r: 11, title: "r_domain", sub: "radius holding 95 % of a nanodomain's localizations",
+      calc: "The running sum of rdf_dom × ring area reaches 95 % of its total at r_pairs: 95 % of same-nanodomain pairs are closer than that. Dividing by √2 turns the pair distance into a distance from the centre, so 95 % of a nanodomain's localizations lie within r_domain of its centre.\nWith a hand-set DOMAIN_SCALE_NM (the October and November runs used 200 nm for me3 and 250 nm for ac) r_domain is that number and there is no √2 correction.",
+      eq: "r_domain = r_pairs / √2",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L874" }, deps: [["D2"], ["CFG", "ref"]] },
+    { id: "D1b", stage: "derive", sec: "2b", c: 3, r: 11, title: "n_domains_g", sub: "cross-check count from g(r)", tag: "logged", dashed: true,
+      calc: "A domain count estimated from g(r) under a Poisson-cluster model, integrating out to r_pairs. For comparison only: it is logged and stored but not used.",
+      eq: "κ = 1 / ∫₀^r_pairs (g(r) − 1)·2πr dr\nn_domains_g = κ × chromatin area",
+      code: { fn: "estimate_n_domains_from_g", at: "hmt_v3/measure.py#L361" }, deps: [["D1"], ["M5", "ref"], ["SRC", "ref"]] },
+    { id: "D3", stage: "derive", sec: "2b", c: 1, r: 12, title: "Excess neighbours", sub: "E = Σ rdf_dom × ring area = φ × μ",
+      calc: "The mean number of excess neighbours a localization has at the nanodomain scale, at least 1. If a fraction φ = 1 − f_noise of the localizations sit in nanodomains of μ localizations each, a nanodomain point has μ such neighbours and a background point none, so E = φ × μ. The RDF fixes that product, not φ and μ separately; D5 chooses φ.",
+      eq: "E = Σᵢ rdf_dom[i] × ring_area[i]",
+      code: { fn: "extract_n_locs_from_rdf", at: "hmt_v3/measure.py#L129" }, deps: [["D2"], ["D1"]] },
+    { id: "D7", stage: "derive", sec: "2b", c: 3.5, r: 12, title: "min_dist", sub: "minimum seed spacing", tag: "inhibition only", dashed: true,
       calc: "Used only when SEED_PLACEMENT is inhibition. If L(r) − r drops below 0 beyond r_domain, min_dist is the r where it is lowest.",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2242", now: "hmt_v3/simulate.py:658" }, deps: [["M5"], ["D1"]] },
-    { id: "D3", stage: "derive", sec: "2b", c: 1, r: 11, title: "n_locs per domain", sub: "Σ rdf_dom × ring area",
-      calc: "The average number of excess neighbours within r_domain, at least 1.",
-      eq: "n_locs = Σᵢ rdf_dom[i] × ring_area[i]",
-      code: { fn: "extract_n_locs_from_rdf", at: "hmt_v3/simulate.py#L2218", now: "hmt_v3/simulate.py:635" }, deps: [["D2"]], weak: ["A4"] },
-    { id: "D4", stage: "derive", sec: "2b", c: 2.5, r: 12, title: "Noise-free reference", sub: "its own simulation: N / n_locs domains → g_ref", tag: "separate sim", dashed: true,
-      calc: "A complete second simulated nucleus, built only to measure g_ref. It has N / n_locs domains (N = the source cell's localization count) placed independently in proportion to the radial profile, built the same way as the real domains, and no noise. Its pair correlation is g_ref.",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2223", now: "hmt_v3/simulate.py:641" }, deps: [["D3"], ["M3"], ["SRC", "ref"], ["M1", "ref"], ["M4", "ref"], ["D2", "ref"]] },
-    { id: "D5", stage: "derive", sec: "2b", c: 3.5, r: 13, title: "Noise fraction", sub: "fit φ;  f_noise = 1 − φ",
-      calc: "Least-squares slope through the origin over bins with r ≤ r_domain where g_ref − 1 is above 20 % of its maximum. φ is clipped to [0, 1]. NOISE_FRACTION in the config would override it. The older local-density estimate is stored as f_noise_heuristic but not used.",
-      eq: "g_real(r) − 1 = φ × (g_ref(r) − 1)\nf_noise = 1 − φ",
-      code: { fn: "estimate_noise_fraction_from_pcf", at: "hmt_v3/simulate.py#L1942", now: "hmt_v3/measure.py:347" }, deps: [["D4"], ["D1"], ["M5", "ref"]] },
-    { id: "D6", stage: "derive", sec: "2b", c: 1, r: 14, title: "n_domains", sub: "round((1 − f_noise) × N / n_locs)",
-      calc: "The number of domains in the calibration nucleus.",
-      eq: "n_domains = round((1 − f_noise) × N / n_locs)",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2237", now: "hmt_v3/simulate.py:654" }, deps: [["D3"], ["D5"], ["SRC", "ref"]], weak: ["A4"] },
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L930" }, deps: [["D1"], ["M5", "ref"]] },
+    { id: "D5", stage: "derive", sec: "2b", c: 3, r: 13, title: "Noise fraction", sub: "trial nuclei matched on local density",
+      calc: "g(r) cannot tell few rich domains on a lot of background from many poor domains with none, so f_noise is chosen by simulation. For each candidate 0, 0.1 … 0.8 the whole nucleus is built three times (D6 through N). Around a sample of up to 20,000 localizations of each, the neighbours within r_domain are counted and divided by the number expected from a uniform spread. The cost is the Wasserstein distance between that distribution and the real nucleus's, and the candidate with the lowest mean cost wins.\nCandidates within two standard errors of the best are stored as f_noise_low and f_noise_high. Read f_noise as somewhere in that range, not as a point value: the code's notes put the resolution at about ±0.2, with an underestimate when the background is large.\nA number in NOISE_FRACTION overrides the fit. f_noise is capped at 0.95. The older local-density heuristic is stored as f_noise_heuristic, and with a hand-set domain scale the earlier g(r)-based estimate as f_noise_from_g; neither is used.",
+      code: { fn: "generate_nucleus · local_density_sample", at: "hmt_v3/simulate.py#L998" }, deps: [["D3"], ["D1", "ref"], ["D8", "ref"], ["D9", "ref"], ["SRC", "ref"]] },
+    { id: "D6", stage: "derive", sec: "2b", c: 1, r: 14, title: "μ and n_domains", sub: "μ = E / φ · n_domains = φ² × N / E",
+      calc: "Localizations per nanodomain, and the number of nanodomains in the calibration nucleus (N = the source cell's localization count, φ = 1 − f_noise). Scaling μ with 1/φ keeps the simulated g(r) at the real amplitude whatever f_noise is; the earlier code used μ = E for every f_noise, which made the clustering too weak whenever there was background. E and N both scale with labelling density, so n_domains does not.",
+      eq: "μ = E / φ\nn_domains = round(φ × N / μ)",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L947" }, deps: [["D3"], ["D5"], ["SRC", "ref"]] },
 
     { id: "S1", stage: "seed", sec: "2b", c: 4, r: 15, title: "Thomas fit", sub: "σ and κ_p from ln[(g − 1)/φ²] vs r²", tag: "decision", decision: true,
-      calc: "For r between r_domain and 500 nm where the excess is positive, fit a straight line against r². σ is the spread of domain centres around their parent, κ_p the parent density. Dividing by φ² undoes the dilution by noise.\nIf fewer than 2 bins qualify or the slope is not negative, the fit fails and seeds are placed by radial Poisson instead.",
-      eq: "ln[(g_real − 1)/φ²] = ln A − r²/(4σ²)\nκ_p = 1 / (4π A σ²)",
-      code: { fn: "fit_thomas_parameters", at: "hmt_v3/simulate.py#L1993", now: "hmt_v3/measure.py:398" }, deps: [["D5"], ["M5", "ref"], ["D1", "ref"]] },
+      calc: "The arrangement g(r) (D9) is fitted for r between r_pairs and 1.5 µm where its excess is positive, as a straight line against r². σ is the spread of nanodomain centres around their parent, κ_p the parent density. Dividing by φ² undoes the dilution by background.\nIf fewer than 2 bins qualify or the slope is not negative, the fit fails and seeds are placed by radial Poisson instead.",
+      eq: "ln[(g_arr − 1)/φ²] = ln A − r²/(4σ²)\nκ_p = 1 / (4π A σ²)",
+      code: { fn: "fit_thomas_parameters", at: "hmt_v3/measure.py#L459" }, deps: [["D9"], ["D5"], ["D1", "ref"]] },
     { id: "S2", stage: "seed", sec: "2b", c: 4, r: 16, title: "Parents", sub: "round(κ_p × chromatin area), placed by radial profile",
       calc: "n_parents = round(κ_p × chromatin area). Each parent goes into a pixel chosen with probability proportional to its band's radial-profile value, at a uniform random position inside the 50 nm pixel. No spacing rule.",
-      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L2045", now: "hmt_v3/simulate.py:303" }, deps: [["S1", null, "fit ok"], ["M1", "ref"], ["SRC", "ref"]] },
+      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L312" }, deps: [["S1", null, "fit ok"], ["M1", "ref"], ["SRC", "ref"]] },
     { id: "SP", stage: "seed", sec: "2b", c: 2, r: 16, title: "Poisson seeds", sub: "n_domains placed independently by profile", tag: "fallback", dashed: true,
       calc: "Used only if the Thomas fit fails. n_domains seeds, each in a pixel chosen in proportion to the radial profile, independent of each other.",
-      code: { fn: "place_seeds_matched", at: "hmt_v3/simulate.py#L1706", now: "hmt_v3/simulate.py:201" }, deps: [["S1", null, "fit fails"], ["D6", "opt"], ["M1", "ref"]] },
+      code: { fn: "place_seeds_matched", at: "hmt_v3/simulate.py#L210" }, deps: [["S1", null, "fit fails"], ["D6", "opt"], ["M1", "ref"]] },
     { id: "S3", stage: "seed", sec: "2b", c: 4, r: 17, title: "Offspring = seeds", sub: "Poisson(n_domains / n_parents) per parent",
-      calc: "Each parent gets Poisson(n_domains / n_parents) offspring. Each offspring's xy is its parent's xy plus a Gaussian offset with standard deviation σ on each axis. Offspring outside the mask are discarded, so slightly fewer than n_domains seeds remain.",
-      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L2045", now: "hmt_v3/simulate.py:303" }, deps: [["S2"], ["D6", "ref"], ["S1", "ref"]], weak: ["A6"] },
+      calc: "Each parent gets Poisson(n_domains / n_parents) offspring. Each offspring's xy is its parent's xy plus a Gaussian offset with standard deviation σ on each axis. An offspring that lands outside the chromatin (past the nuclear edge or in a nucleolus) is redrawn around the same parent, up to 20 times, and dropped only if every redraw misses.",
+      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L312" }, deps: [["S2"], ["D6", "ref"], ["S1", "ref"]], weak: ["A6"] },
     { id: "S4", stage: "seed", sec: "2b", c: 3, r: 18, title: "Seed z", sub: "drawn from the z pool of the seed's band",
-      calc: "Each seed's z is drawn at random from the real z values in its own band, or from the whole-nucleus pool for sparse bands.",
-      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L2045", now: "hmt_v3/simulate.py:303" }, deps: [["S3"], ["SP", "opt"], ["M4", "ref"]], weak: ["A5", "A6"] },
+      calc: "Each seed's z is drawn at random from the real z values in the band the seed itself landed in (not its parent's), or from the whole-nucleus pool for sparse bands.",
+      code: { fn: "place_seeds_thomas", at: "hmt_v3/simulate.py#L312" }, deps: [["S3"], ["SP", "opt"], ["M4", "ref"]], weak: ["A5", "A6"] },
 
-    { id: "B", stage: "build", sec: "2b", c: 2, r: 19, title: "Domain localizations", sub: "Poisson(n_locs) points per seed, shaped by rdf_dom and ADF",
-      calc: "For every seed:\nPoint count: Poisson(n_locs).\nDistance from seed: ring i chosen with probability ∝ rdf_dom[i] × ring_area[i]; r = (i + U) × 10 nm.\nDirection: uniform on [0, 2π).\nz: bin j chosen ∝ ADF[j]; z = seed z ± (j + U) × 10 nm, random sign.\nLabel: the domain's index. (U is uniform on [0, 1).)",
-      code: { fn: "spawn_nanodomains", at: "hmt_v3/simulate.py#L472", now: "hmt_v3/simulate.py:370" }, deps: [["S4"], ["D2", "ref"], ["D3", "ref"], ["M3", "ref"]], weak: ["A2", "A3", "A8"] },
-    { id: "N", stage: "build", sec: "2b", c: 4, r: 19, title: "Noise localizations", sub: "f_noise × N points, label −1",
-      calc: "f_noise × N points.\nxy: a pixel chosen uniformly from bands whose radial profile is above 0 (support mode), never a nucleolar one, then a random position inside it.\nz: drawn from the whole-nucleus z pool.\nLabel: −1.",
-      code: { fn: "add_noise_locs", at: "hmt_v3/simulate.py#L415", now: "hmt_v3/simulate.py:432" }, deps: [["D5", "ref"], ["SRC", "ref"], ["M1", "ref"], ["M4", "ref"]], weak: ["A7"] },
+    { id: "B", stage: "build", sec: "2b", c: 2, r: 19, title: "Domain localizations", sub: "bursts around each seed",
+      calc: "For every seed:\nBursts: Poisson(μ / burst size) burst centres. Distance from the seed: ring i chosen with probability ∝ rdf_dom[i] × ring_area[i]; r = (i + U) × 10 nm ÷ √2.\nLocalizations: Poisson(burst size) per burst, placed around the burst centre the same way from rdf_burst.\nDirection: uniform on [0, 2π).\nz: bin j chosen ∝ ADF[j]; z = seed z ± (j + U) × 10 nm, random sign, drawn for each localization (bursts are lateral only).\nLabel: the nanodomain's index, not the burst's. (U is uniform on [0, 1).)\nThe ÷ √2 turns the RDF's pair distance into a distance from the centre. With nucleoli excluded, a burst centre or localization that lands outside the chromatin is redrawn up to 10 times, then dropped.\nWithout a burst level, or with a hand-set DOMAIN_SCALE_NM, each seed gets Poisson(μ) localizations straight from rdf_dom (hand-set: without the ÷ √2).",
+      code: { fn: "spawn_nanodomains_bursts", at: "hmt_v3/simulate.py#L528" }, deps: [["S4"], ["D2", "ref"], ["D6", "ref"], ["D8", "ref"], ["M3", "ref"]], weak: ["A3", "A8"] },
+    { id: "N", stage: "build", sec: "2b", c: 4, r: 19, title: "Background localizations", sub: "uniform bursts, label −1",
+      calc: "round(f_noise × N / burst size) burst centres, each in a pixel chosen uniformly from bands whose radial profile is above 0 (support mode), never a nucleolar one, at a random position inside it. Each centre gets Poisson(burst size) localizations placed from rdf_burst as in B: a lone labelled histone is detected as often as one in a nanodomain.\nz: drawn from the whole-nucleus z values.\nLabel: −1.\nWithout a burst level: f_noise × N single points.",
+      code: { fn: "add_noise_locs", at: "hmt_v3/simulate.py#L582" }, deps: [["D5", "ref"], ["D8", "ref"], ["D2", "ref"], ["SRC", "ref"], ["M1", "ref"]], weak: ["A7"] },
 
     { id: "OUT", stage: "output", sec: "2b", c: 3, r: 20, title: "Simulated nucleus", sub: "x, y, z + true label, about N points",
-      calc: "Domain localizations plus noise: about (1 − f_noise) × N + f_noise × N, roughly the source cell's total. Every point carries its true domain label (−1 for noise). Saved as <ch>_simulated.parquet.",
-      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L2110", now: "hmt_v3/simulate.py:523" }, deps: [["B"], ["N"]], weak: ["A1"] },
+      calc: "The final build at the chosen f_noise: domain localizations plus background, roughly the source cell's total N. Every point carries its true nanodomain label (−1 for background). Saved as <ch>_simulated.parquet.",
+      code: { fn: "generate_nucleus", at: "hmt_v3/simulate.py#L673" }, deps: [["B"], ["N"]], weak: ["A1"] },
     { id: "QC", stage: "output", sec: "2b", c: 5, r: 20, title: "QC plot + JSON block", sub: "g and L, sim vs real · generate_nucleus fields",
-      calc: "<ch>_pair_correlation.png overlays the simulation's g(r) and L(r), noise included, on the source cell's. They should lie on top of each other.\nThe generate_nucleus block in the calibration JSON stores n_domains, n_domains_g, r_domain, the placement used, Thomas σ and κ_p, f_noise, f_noise_heuristic and n_locs.",
-      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L156" }, deps: [["OUT"], ["M5", "ref"], ["D1b", "ref"]] },
+      calc: "<ch>_pair_correlation.png overlays the simulation's g(r) and L(r), background included, on the source cell's. They should lie on top of each other.\nThe generate_nucleus block in the calibration JSON stores every scalar the simulation derived: n_domains, n_domains_g_estimate, n_seeds_placed, r_domain_nm and r_domain_pairs_nm, domain_scale_source, the fitted burst and nanodomain σ, burst_size, n_excess_neighbours, n_locs_per_domain, the placement used, Thomas σ and κ_p, f_noise with its method, low and high, f_noise_heuristic, the point counts, and the nucleolar and chromatin areas.",
+      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L165" }, deps: [["OUT"], ["M5", "ref"], ["D1b", "ref"]] },
 
     { id: "C1", stage: "calib", sec: "2c", c: 3, r: 21, title: "5 µm crop", sub: "density closest to the nucleus mean",
       calc: "DBSCAN over a whole nucleus for every parameter pair would be too slow, so the search runs on a square crop. Every window position on the 50 nm grid that is at least 95 % inside the chromatin (mask minus nucleoli) is scored by its density (localizations ÷ chromatin area inside it); the window closest to the whole simulated nucleus's mean density wins, so the crop is measured the way a real cell is in step 03. If none fits, the size shrinks by 20 % at a time down to 1.5 µm. The crop's chromatin area is the density denominator for the rest of step 02.",
-      code: { fn: "choose_crop", at: "drivers/02_calibrate.py#L53" }, deps: [["OUT"], ["SRC", "ref"], ["CFG", "ref"]] },
-    { id: "C2", stage: "calib", sec: "2c", c: 5, r: 21, title: "Domain overlap", sub: "true domains closer than 2 × domain scale", tag: "logged", dashed: true,
-      calc: "For each true domain in the crop: the 3D distance to the nearest other domain centroid minus 2 × the domain scale. Negative means the two overlap. The fraction overlapping is logged and stored as gt_frac_domains_overlapping; a high value means no DBSCAN setting can separate the domains.",
-      code: { fn: "diagnose_domain_packing", at: "hmt_v3/simulate.py#L1616", now: "hmt_v3/calibrate.py:375" }, deps: [["C1"]], weak: ["A1"] },
+      code: { fn: "choose_crop", at: "drivers/02_calibrate.py#L59" }, deps: [["OUT"], ["SRC", "ref"], ["CFG", "ref"]] },
+    { id: "C2", stage: "calib", sec: "2c", c: 5, r: 21, title: "Domain overlap", sub: "true domains closer than 2 × r_domain", tag: "logged", dashed: true,
+      calc: "For each true domain in the crop: the 3D distance to the nearest other domain centroid minus 2 × r_domain (D1). Negative means the two overlap. The fraction overlapping is logged and stored as gt_frac_domains_overlapping; a high value means no DBSCAN setting can separate the domains.",
+      code: { fn: "diagnose_domain_packing", at: "hmt_v3/calibrate.py#L382" }, deps: [["C1"], ["D1", "ref"]], weak: ["A1"] },
     { id: "T1", stage: "calib", sec: "2d", c: 3, r: 22, title: "Ten densities", sub: "random subsets: 1.0, 0.9 … 0.1",
-      calc: "The crop is randomly subsampled without replacement to each fraction of its localizations. Domain and noise points are thinned alike, so every fraction has the same domains and the same noise fraction, with fewer points. A fraction's density = its count ÷ the crop's chromatin area.",
-      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L171" }, deps: [["C1"], ["CFG", "ref"]], weak: ["B9"] },
+      calc: "The crop is randomly subsampled without replacement to each fraction of its localizations. Domain and background points are thinned alike, so every fraction has the same domains and the same noise fraction, with fewer points. A fraction's density = its count ÷ the crop's chromatin area.",
+      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L182" }, deps: [["C1"], ["CFG", "ref"]], weak: ["B9"] },
 
     { id: "E1", stage: "calib", sec: "2e", c: 1, r: 23, title: "gt_target", sub: "mean 2 × p75 radius of the true domains",
       calc: "Computed once, on fraction 1.0. For every true domain with at least 10 points: 2 × the 75th percentile of xy distance from the domain's centroid. gt_target is the mean over domains.",
       eq: "d = 2 × p75(|xy − centroid|)\ngt_target = mean d",
-      code: { fn: "calculate_geometric_gt_target", at: "hmt_v3/simulate.py#L650", now: "hmt_v3/measure.py:452" }, deps: [["T1", null, "fraction 1.0"]], weak: ["B4", "B6"] },
+      code: { fn: "calculate_geometric_gt_target", at: "hmt_v3/measure.py#L513" }, deps: [["T1", null, "fraction 1.0"]], weak: ["B4", "B6"] },
     { id: "E2", stage: "calib", sec: "2e", c: 3, r: 24, title: "Size cost", sub: "| mean cluster size − gt_target |",
       calc: "Runs DBSCAN and sizes every cluster with the same p75 diameter. Clusters under 10 points count as 20 nm (penalizes fragments); clusters wider than 4 × gt_target count as 20 × gt_target (penalizes merged domains). The cost is 10⁵ if DBSCAN finds no clusters.",
       eq: "cost = | mean cluster size − gt_target |",
-      code: { fn: "domain_size_cost", at: "hmt_v3/simulate.py#L695", now: "hmt_v3/calibrate.py:42" }, deps: [["E1"], ["T1", null, "each fraction"]], weak: ["B1", "B5"] },
+      code: { fn: "domain_size_cost", at: "hmt_v3/calibrate.py#L49" }, deps: [["E1"], ["T1", null, "each fraction"]], weak: ["B1", "B5"] },
     { id: "E3", stage: "calib", sec: "2e", c: 3, r: 25, title: "Best pair per fraction", sub: "coarse grid → bounded minimizer, 14 min_samples",
-      calc: "For every fraction and every min_samples in 5, 10 … 70: try eps = 10, 25 … 220 nm, then refine with scipy's bounded scalar minimizer (tolerance 0.2 nm) within ±15 nm of the best, kept inside 10–225 nm. DBSCAN runs in 3D on every point, noise included. Each fraction keeps its lowest-cost (eps, min_samples).",
-      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/simulate.py#L1237", now: "hmt_v3/calibrate.py:123" }, deps: [["E2"], ["CFG", "ref"]], weak: ["B2", "B3", "B6", "B10"] },
+      calc: "For every fraction and every min_samples in 5, 10 … 70: try eps = 10, 25 … 220 nm, then refine with scipy's bounded scalar minimizer (tolerance 0.2 nm) within ±15 nm of the best, kept inside 10–225 nm. DBSCAN runs in 3D on every point, background included. Each fraction keeps its lowest-cost (eps, min_samples).",
+      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/calibrate.py#L130" }, deps: [["E2"], ["CFG", "ref"]], weak: ["B2", "B3", "B6", "B10"] },
     { id: "E4", stage: "calib", sec: "2e", c: 5, r: 25, title: "Keep fraction?", sub: "best cost under 50 nm", tag: "decision", decision: true,
       calc: "A fraction enters the curve fit only if its best cost is under 50 nm (SIZE_COST_THRESHOLD_NM). Every fraction's result, passed or not, is kept in the all_* fields of the calibration JSON.",
-      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/simulate.py#L1237", now: "hmt_v3/calibrate.py:123" }, deps: [["E3"]] },
+      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/calibrate.py#L130" }, deps: [["E3"]] },
 
     { id: "F1", stage: "calib", sec: "2f", c: 3, r: 26, title: "Calibration curves", sub: "eps = a·ρ^b · min_samples = m·ρ + c",
       calc: "Over the fractions that passed: a straight-line fit of log₁₀ eps on log₁₀ ρ, and a linear fit of min_samples on ρ (ρ in localizations per nm²). Saved as eps_coef (a), eps_exp (b), min_samples_slope (m), min_samples_intercept (c) and both R². The calibration counts as converged only if at least 2 fractions passed; step 03 refuses one that did not.",
       eq: "eps = a × ρ^b\nmin_samples = m × ρ + c",
-      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/simulate.py#L1437", now: "hmt_v3/calibrate.py:319" }, deps: [["E4", null, "passed"]], weak: ["B2"] },
+      code: { fn: "optimize_dbscan_size_matching", at: "hmt_v3/calibrate.py#L130" }, deps: [["E4", null, "passed"]], weak: ["B2"] },
 
     { id: "G1", stage: "calib", sec: "2g", c: 1, r: 27, title: "Fixed vs corrected", sub: "size-vs-density R², Fig. 4b/c",
-      calc: "Clusters every fraction twice: with the parameters the curves give at fraction 1.0's density (fixed), and with the parameters at each fraction's own density (corrected; eps ≥ 10 nm, min_samples ≥ 3). For nanodomains with at least 10 points it takes the mean bounding-box size and regresses it on density. Corrected sizes should stay flat (low R²); fixed sizes drift. Saved as <ch>_size_vs_density.csv and .png and as size_vs_density_r2.",
-      code: { fn: "size_vs_density_check", at: "drivers/02_calibrate.py#L105" }, deps: [["F1"], ["T1", "ref"]], weak: ["B1", "B4"] },
+      calc: "Clusters every fraction twice: with the parameters the curves give at fraction 1.0's density (fixed), and with the parameters at each fraction's own density (corrected; eps ≥ 10 nm, min_samples ≥ 3). For nanodomains with at least 10 points it takes the mean bounding-box size and regresses it on density. Corrected sizes should stay flat (low R²); fixed sizes drift. A fraction where a method finds no nanodomain is left out of that method's R², and the log says so. Runs only if the calibration converged. Saved as <ch>_size_vs_density.csv and .png and as size_vs_density_r2.",
+      code: { fn: "size_vs_density_check", at: "drivers/02_calibrate.py#L111" }, deps: [["F1"], ["T1", "ref"]], weak: ["B1", "B4"] },
     { id: "J", stage: "output", sec: "2g", c: 4, r: 27, title: "<ch>_calibration.json", sub: "curves, every fraction, generate_nucleus block",
-      calc: "calibration/<key>/<ch>_calibration.json, which step 03 reads:\nthe curves (eps_coef, eps_exp, min_samples_slope, min_samples_intercept, both R²);\nper fraction that passed and for every fraction (densities, best eps and min_samples, size errors);\nthe setup (gt_target, calibration_area_nm2, crop_bounds_nm, use_z, density_fractions, min_samples_range, domain_scale_nm, source_cell);\ndiagnostics (the generate_nucleus block, gt_frac_domains_overlapping, converged, size_vs_density_r2).",
-      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L186" }, deps: [["F1"], ["G1"], ["QC", "ref"], ["C2", "ref"], ["E4", "ref"]] },
+      calc: "calibration/<key>/<ch>_calibration.json, which step 03 reads:\nthe curves (eps_coef, eps_exp, min_samples_slope, min_samples_intercept, both R²);\nper fraction that passed and for every fraction (densities, best eps and min_samples, size errors);\nthe setup (gt_target, calibration_area_nm2, crop_bounds_nm, use_z, nucleoli_excluded, source_nucleoli_area_um2, density_fractions, min_samples_range, domain_scale_nm = the r_domain used, domain_scale_setting = the config value, source_cell);\ndiagnostics (the generate_nucleus block, gt_frac_domains_overlapping, converged, size_vs_density_r2).",
+      code: { fn: "calibrate_channel", at: "drivers/02_calibrate.py#L198" }, deps: [["F1"], ["G1"], ["QC", "ref"], ["C2", "ref"], ["E4", "ref"]] },
 
     { id: "P1", stage: "apply", sec: "03", c: 2, r: 28, title: "Each cell's density", sub: "masked localizations ÷ chromatin area",
-      calc: "For every cell and mark: pick the calibration for the cell's key (its condition in per_condition mode, the cell itself in per_cell, or pooled). The step stops with an error if that file is missing, was fit with a different USE_Z, or did not converge.\nρ = the cell's masked localizations for this mark ÷ chromatin area (÷ the whole mask area if the calibration was made with the nucleoli filled), the definition from step 01 and the crop.",
-      code: { fn: "cluster_cell", at: "drivers/03_cluster.py#L25" }, deps: [["Q8", "ref"]] },
+      calc: "For every cell and mark: pick the calibration for the cell's key (its condition in per_condition mode, the cell itself in per_cell, or pooled). The step stops with an error if that file is missing, was fit with a different USE_Z, or did not converge.\nρ = the cell's masked localizations for this mark ÷ chromatin area if the calibration's nucleoli_excluded flag is set, ÷ the whole mask area if not. The cell follows whatever its calibration used, so both are measured the same way.",
+      code: { fn: "cluster_cell", at: "drivers/03_cluster.py#L27" }, deps: [["Q8", "ref"]] },
     { id: "P2", stage: "apply", sec: "03", c: 3, r: 29, title: "Density-corrected DBSCAN", sub: "parameters read off the curves, 3D",
       calc: "Evaluates the curves at the cell's density with the floors MIN_EPS_NM and MIN_MIN_SAMPLES, then runs one DBSCAN over the whole nucleus in 3D; unclustered points get label −1. extrapolated is true when ρ is more than 5 % outside the densities the curves were fit on; the cell is still clustered and kept.",
       eq: "eps = max(a × ρ^b, 10 nm)\nmin_samples = max(round(m × ρ + c), 3)",
-      code: { fn: "cluster_dbscan_density_corrected", at: "hmt_v3/cluster.py#L54", now: "hmt_v3/cluster.py:59" }, deps: [["P1"], ["J"]], weak: ["B6", "B7", "B11"] },
+      code: { fn: "cluster_dbscan_density_corrected", at: "hmt_v3/cluster.py#L59" }, deps: [["P1"], ["J"]], weak: ["B6", "B7", "B11"] },
     { id: "P3", stage: "apply", sec: "03", c: 3, r: 30, title: "Nanodomains", sub: "size, count, centroid per domain",
       calc: "One row per cluster with at least 4 points and a valid 2D hull: bb_size_2D (mean of the xy bounding-box width and height, the manuscript's nanodomain size), geometric_diameter_2D (the p75 statistic the calibration targeted), bb_size_3D, hull area and volume, 2D and 3D density, point count and centroid.",
-      code: { fn: "calculate_nanodomain_characteristics", at: "hmt_v3/cluster.py#L166", now: "hmt_v3/cluster.py:111" }, deps: [["P2"]], weak: ["B4", "B5"] },
+      code: { fn: "calculate_nanodomain_characteristics", at: "hmt_v3/cluster.py#L111" }, deps: [["P2"]], weak: ["B4", "B5"] },
     { id: "P4", stage: "output", sec: "03", c: 3, r: 31, title: "Per-cell cluster files", sub: "clustered parquet · nanodomains.csv · cluster.json",
-      calc: "cells/<cell_id>/: <ch>_clustered.parquet (localizations with cluster_label), <ch>_nanodomains.csv (one row per nanodomain), and cluster.json with the density, eps, min_samples, calibrated density range, extrapolation flag, nanodomain count, fraction of localizations clustered, mean and median bounding-box size and mean diameter for each mark.",
-      code: { fn: "cluster_cell", at: "drivers/03_cluster.py#L46" }, deps: [["P3"], ["P2", "ref"]] },
+      calc: "cells/<cell_id>/: <ch>_clustered.parquet (every masked localization with its cluster_label), <ch>_nanodomains.csv (one row per nanodomain), and cluster.json with, for each mark, the density and the area it was taken over (chromatin or whole mask), eps, min_samples, calibrated density range, extrapolation flag, localization and nanodomain counts, fraction of localizations clustered, mean and median bounding-box size and mean diameter.",
+      code: { fn: "cluster_cell", at: "drivers/03_cluster.py#L50" }, deps: [["P3"], ["P2", "ref"]] },
 
     { id: "R1", stage: "analyze", sec: "04", c: 1, r: 32, title: "Radial profiles", sub: "each mark's density in the 100 bands",
-      calc: "For each mark: masked localizations per chromatin pixel in each radial band (the same function as M1, nucleolar pixels left out; a band that is all nucleolus is blank, and radial_profile.csv lists each band's nucleolar fraction), reported as density per µm² and normalized to the mark's densest band. radius_pct = band + 0.5, so 0.5 % is the core and 99.5 % the rim (Fig. 3c, 6c/f).",
-      code: { fn: "radial_profile → extract_radial_density_profile", at: "drivers/04_spatial.py#L26" }, deps: [["Q8", "ref"]] },
+      calc: "For each mark: masked localizations per chromatin pixel in each radial band (the same function as M1, nucleolar pixels left out), reported as density per µm² and normalized to the mark's densest band. A band that is all nucleolus, or that nucleoli cut down to fewer than 20 chromatin pixels (RADIAL_MIN_CHROMATIN_PX), is left blank; bands without nucleoli are never blanked. radial_profile.csv also lists each band's chromatin pixel count and nucleolar fraction. radius_pct = band + 0.5, so 0.5 % is the core and 99.5 % the rim (Fig. 3c, 6c/f).",
+      code: { fn: "radial_profile → extract_radial_density_profile", at: "drivers/04_spatial.py#L28" }, deps: [["Q8", "ref"]] },
     { id: "R2", stage: "analyze", sec: "04", c: 3, r: 32, title: "SNCR curves", sub: "self ÷ other-mark neighbours around each nanodomain",
-      calc: "Around every nanodomain centroid of one mark, in 2D disks of r = 10, 20 … 300 nm, count same-mark (self) and other-mark (nonself) neighbours. Done for both reference marks and two neighbour definitions:\nlocalizations (primary): the two marks' clustered localizations; the reference domain's own localizations count as self.\nnanodomains: the other domains' centroids; the reference domain is excluded.\nSummaries per r: mean_ratio (mean of each domain's self ÷ nonself, over domains with at least one nonself neighbour; the manuscript's SNCR), pooled_ratio (Σ self ÷ Σ nonself), chance_ratio (the whole-nucleus abundance ratio) and frac_no_nonself.",
-      code: { fn: "nanodomain_sncr", at: "hmt_v3/postprocess.py#L264", now: "hmt_v3/postprocess.py:203" }, deps: [["P4"], ["CFG", "ref"]] },
+      calc: "Around every nanodomain centroid of one mark, in 2D disks of r = 10, 20 … 300 nm, count same-mark (self) and other-mark (nonself) neighbours. Done for both reference marks and two neighbour definitions:\nlocalizations (primary): all of the two marks' masked localizations, clustered or not; the reference domain's own localizations count as self.\nnanodomains: the other domains' centroids; the reference domain is excluded.\nSummaries per r: mean_ratio (mean of each domain's self ÷ nonself, over domains with at least one nonself neighbour; the manuscript's SNCR), pooled_ratio (Σ self ÷ Σ nonself), chance_ratio (the whole-nucleus abundance ratio) and frac_no_nonself.",
+      code: { fn: "nanodomain_sncr", at: "hmt_v3/postprocess.py#L203" }, deps: [["P4"], ["CFG", "ref"]] },
     { id: "R3", stage: "analyze", sec: "04", c: 3, r: 33, title: "SNCR decay rate", sub: "fit A·e^(k·r) + C from the peak, r ≤ 200 nm",
       calc: "For each reference mark and neighbour definition, the mean_ratio curve is fitted from its maximum outward, over r ≤ 200 nm, with k bounded to [−1, 0]. k (1/nm, negative = decaying) is the per-cell statistic of Fig. S3b/c; it does not depend on the curve's scale. NaN if fewer than 4 points remain or the fit fails.",
       eq: "y(r) = A × e^(k·r) + C",
-      code: { fn: "fit_exponential_decay", at: "hmt_v3/postprocess.py#L357", now: "hmt_v3/postprocess.py:296" }, deps: [["R2"]] },
+      code: { fn: "fit_exponential_decay", at: "hmt_v3/postprocess.py#L296" }, deps: [["R2"]] },
     { id: "R4", stage: "output", sec: "04", c: 2, r: 34, title: "Per-cell spatial files", sub: "radial_profile · sncr · sncr_fit · spatial.png",
       calc: "cells/<cell_id>/: radial_profile.csv, sncr.csv (every curve), sncr_fit.csv (k, A, C, R² per reference mark and neighbour definition) and spatial.png (the primary SNCR curves normalized to their maximum, and both radial profiles).",
-      code: { fn: "main", at: "drivers/04_spatial.py#L111" }, deps: [["R1"], ["R3"]] },
+      code: { fn: "main", at: "drivers/04_spatial.py#L112" }, deps: [["R1"], ["R3"]] },
 
     { id: "K1", stage: "analyze", sec: "05", c: 2.5, r: 35, title: "Pool cells", sub: "one row per cell, plus every domain and curve",
-      calc: "Every cell in the manifest with preprocess.json, cluster.json and sncr_fit.csv; cells missing any of them are left out with a warning. Per cell: localization counts, me3:ac ratio, nucleolar area and fraction, calibration key, and for each mark the nanodomain count (also per 100 µm² of chromatin), mean and median bounding-box size, mean diameter, fraction clustered, density, eps, min_samples, extrapolation flag and SNCR decay rate (primary neighbour definition). Also concatenates every nanodomain, SNCR curve, fit and radial profile.",
-      code: { fn: "collect", at: "drivers/05_compare.py#L27" }, deps: [["R4"], ["P4", "ref"], ["Q8", "ref"]], weak: ["B11"] },
+      calc: "Every cell in the manifest with preprocess.json, cluster.json and sncr_fit.csv; cells missing any of them are left out with a warning. Per cell: mask and chromatin area, localization counts, me3:ac ratio, nucleolar area and fraction, calibration key, and for each mark the nanodomain count (also per 100 µm² of the area its density was taken over: chromatin with EXCLUDE_NUCLEOLI), mean and median bounding-box size, mean diameter, fraction clustered, density, eps, min_samples, extrapolation flag and SNCR decay rate (primary neighbour definition). Also concatenates every nanodomain, SNCR curve, fit and radial profile.",
+      code: { fn: "collect", at: "drivers/05_compare.py#L29" }, deps: [["R4"], ["P4", "ref"], ["Q8", "ref"]], weak: ["B11"] },
     { id: "K2", stage: "analyze", sec: "05", c: 1, r: 36, title: "Condition statistics", sub: "each condition vs NT: Mann–Whitney, Welch t",
-      calc: "For me3:ac ratio and, per mark, mean bounding-box size, nanodomain count, SNCR decay rate and fraction clustered: each condition against CONDITION_ORDER[0] (NT). Reports n, mean, SD and median per group and the Mann–Whitney U and Welch t p-values (NaN with fewer than 2 cells in a group). The log also counts (cell, mark) pairs clustered outside their calibrated range.",
-      code: { fn: "compare_conditions", at: "drivers/05_compare.py#L61" }, deps: [["K1"]], weak: ["B8"] },
+      calc: "For me3:ac ratio, nucleolar fraction and, per mark, mean bounding-box size, nanodomain count, nanodomains per 100 µm², SNCR decay rate and fraction clustered: each condition against CONDITION_ORDER[0] (NT). Reports n, mean, SD and median per group and the Mann–Whitney U and Welch t p-values (NaN with fewer than 2 cells in a group). The log also counts (cell, mark) pairs clustered outside their calibrated range.",
+      code: { fn: "compare_conditions", at: "drivers/05_compare.py#L71" }, deps: [["K1"]], weak: ["B8"] },
     { id: "K3", stage: "analyze", sec: "05", c: 4, r: 36, title: "Condition figures", sub: "Fig. 6b/c/e/f/g/h, Fig. S3a–c",
       calc: "fig6g_nanodomain_size and fig6h_nanodomain_count: per-cell means as dots by condition and mark, with Mann–Whitney stars. figS3_ratio_and_decay: me3:ac ratio and both decay rates. fig6_sncr_by_condition: mean ± SEM of the primary SNCR curves, each cell normalized to its maximum (6b/e). fig6_radial_by_condition: mean ± SEM of the normalized radial profiles (6c/f). Each dot is one nucleus.",
-      code: { fn: "main", at: "drivers/05_compare.py#L140" }, deps: [["K1"], ["K2"]], weak: ["B4"] },
+      code: { fn: "main", at: "drivers/05_compare.py#L151" }, deps: [["K1"], ["K2"]], weak: ["B4"] },
     { id: "K4", stage: "output", sec: "05", c: 2.5, r: 37, title: "results/", sub: "summary tables, stats.csv, five figures",
       calc: "per_cell_summary.csv, nanodomains_all.csv, sncr_all.csv, sncr_fits_all.csv, radial_profiles_all.csv, stats.csv, and the five condition figures.",
-      code: { fn: "main", at: "drivers/05_compare.py#L125" }, deps: [["K2"], ["K3"]] }
+      code: { fn: "main", at: "drivers/05_compare.py#L128" }, deps: [["K2"], ["K3"]] }
   ];
 
   const byId = Object.fromEntries(NODES.map(n => [n.id, n]));
@@ -658,7 +671,7 @@ detect_nucleoli then finds the nucleoli again inside the filled mask: enclosed r
     Object.values(STAGES).map(s => `<span><i style="background:${s.color}"></i>${s.short}</span>`).join("") +
     `<span><i class="ln" style="border-color:var(--edge);border-top-style:dashed"></i>conditional</span>` +
     `<span><span class="mono">from X</span>input from further up</span>` +
-    `<span><span class="wk">A2</span>weak point</span>`;
+    `<span><span class="wk">A3</span>weak point</span>`;
 
   // Selection
   const parents = id => byId[id].deps.map(d => d[0]).filter(p => byId[p]);
@@ -675,7 +688,7 @@ detect_nucleoli then finds the nucleoli again inside the filled mask: enclosed r
   }
   function codeHtml(c) {
     const label = c.at.replace("#L", ":");
-    let s = `<code>${esc(c.fn)}</code> · <a href="${BASE}${c.at}" target="_blank" rel="noopener">${esc(label)}</a> at 740d91b`;
+    let s = `<code>${esc(c.fn)}</code> · <a href="${BASE}${c.at}" target="_blank" rel="noopener">${esc(label)}</a> at cc69868`;
     if (c.now) s += `<br><span class="empty">After the module split: ${esc(c.now)}</span>`;
     return s;
   }
