@@ -21,6 +21,13 @@ which cluster.cluster_dbscan_density_corrected then evaluates per cell.
     ARI / F1 objective (earlier approach, kept for comparison)
         optimize_epsilon, optimize_dbscan_params, epsilon_cost_cluster,
         domain_detection_f1
+    matched-domain objective (alternative to size matching; see drivers/compare_objectives.py)
+        match_domains (one-to-one domain matching: F1, per-domain size ratio,
+        split / merged counts), domain_match_cost, score_dbscan_grid (both
+        objectives from one DBSCAN run; fast enough for a whole nucleus),
+        optimize_dbscan_domain_matching, compare_calibration_objectives +
+        plot_objective_comparison (size matching vs domain matching, scored the
+        same way)
 """
 import time
 
@@ -1192,3 +1199,538 @@ def optimize_dbscan_params(fraction_dfs, calibration_area_nm2, min_samples_range
         plt.show()
 
     return result
+
+
+# --- Matched-domain calibration (alternative objective to size matching) ----------
+
+def match_domains(true_labels, pred_labels, xy=None, iou_threshold=0.5, min_points=10, percentile=75.0):
+    """
+    One-to-one matching of predicted DBSCAN clusters to ground-truth domains,
+    scored per domain instead of as a population average.
+
+    A predicted cluster and a true domain are a candidate pair if they share
+    localizations; the pair's score is the Intersection-over-Union (IoU) of
+    their localization sets. Pairs are accepted greedily from the highest IoU
+    down, each domain and each cluster used at most once, and only pairs with
+    IoU >= iou_threshold count as a detection. Noise (label -1) is never
+    matched on either side.
+
+    Differences from domain_detection_f1 (kept unchanged): the matching is
+    strictly one-to-one and ranked by IoU (not by raw overlap), and this also
+    returns what a detection score alone cannot say -- how well the SIZE of
+    each found domain is measured, and in which direction the errors go
+    (domains split into several clusters vs. several domains merged into one).
+
+    Args:
+        true_labels:   (N,) ground-truth cluster_label array (-1 = noise)
+        pred_labels:   (N,) predicted label array (-1 = noise)
+        xy:            optional (N, 2+) coordinates in nm. If given, each matched
+                       pair's diameter (2 x percentile of point-to-centroid
+                       distance in xy, as in calculate_geometric_gt_target) is
+                       measured on both sides and their ratio reported.
+        iou_threshold: minimum IoU for a pair to count as a detection
+        min_points:    a matched pair's size ratio is only measured when both
+                       the domain and the cluster have at least this many points
+        percentile:    percentile defining the diameter
+
+    Returns:
+        dict with keys:
+            'precision', 'recall', 'f1', 'tp', 'fp', 'fn'
+            'n_true_domains', 'n_pred_clusters': counts excluding noise
+            'n_split':   true domains from which two or more predicted clusters
+                         each draw most (> 50%) of their points (over-segmentation)
+            'n_merged':  predicted clusters that hold most (> 50%) of the points
+                         of two or more true domains (under-segmentation)
+            'frac_clustered': fraction of localizations assigned to any cluster
+            'matches':   DataFrame, one row per detection: true_label, pred_label,
+                         iou, n_true, n_pred (+ true_diameter, pred_diameter,
+                         size_ratio if xy was given)
+            'median_size_ratio', 'size_ratio_q25', 'size_ratio_q75': predicted /
+                         true diameter over the detections (NaN without xy or
+                         without a measurable detection)
+    """
+    true_labels = np.asarray(true_labels)
+    pred_labels = np.asarray(pred_labels)
+    true_unique, true_inv = np.unique(true_labels, return_inverse=True)
+    pred_unique, pred_inv = np.unique(pred_labels, return_inverse=True)
+
+    cont = contingency_matrix(true_labels, pred_labels, sparse=True).tocoo()
+    true_sizes = np.bincount(true_inv, minlength=len(true_unique))
+    pred_sizes = np.bincount(pred_inv, minlength=len(pred_unique))
+
+    keep = (true_unique[cont.row] != -1) & (pred_unique[cont.col] != -1)
+    rows, cols, overlap = cont.row[keep], cont.col[keep], cont.data[keep].astype(float)
+    iou = overlap / (true_sizes[rows] + pred_sizes[cols] - overlap)
+
+    # greedy one-to-one assignment, best IoU first
+    candidates = np.flatnonzero(iou >= iou_threshold)
+    candidates = candidates[np.argsort(-iou[candidates], kind="stable")]
+    used_true, used_pred, matched = set(), set(), []
+    for k in candidates:
+        r, c = int(rows[k]), int(cols[k])
+        if r in used_true or c in used_pred:
+            continue
+        used_true.add(r)
+        used_pred.add(c)
+        matched.append((r, c, float(iou[k])))
+
+    n_true = int(np.sum(true_unique != -1))
+    n_pred = int(np.sum(pred_unique != -1))
+    tp = len(matched)
+    fp, fn = n_pred - tp, n_true - tp
+    precision = tp / n_pred if n_pred else 0.0
+    recall = tp / n_true if n_true else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+
+    # error direction
+    mostly_this_domain = overlap / pred_sizes[cols] > 0.5   # cluster drawn mostly from this domain
+    most_of_domain = overlap / true_sizes[rows] > 0.5       # cluster holds most of this domain
+    n_split = int(np.sum(np.bincount(rows[mostly_this_domain], minlength=len(true_unique)) >= 2))
+    n_merged = int(np.sum(np.bincount(cols[most_of_domain], minlength=len(pred_unique)) >= 2))
+
+    matches = pd.DataFrame({
+        "true_label": [true_unique[r] for r, _, _ in matched],
+        "pred_label": [pred_unique[c] for _, c, _ in matched],
+        "iou": [v for _, _, v in matched],
+        "n_true": [int(true_sizes[r]) for r, _, _ in matched],
+        "n_pred": [int(pred_sizes[c]) for _, c, _ in matched],
+    })
+
+    ratios = np.array([])
+    if xy is not None:
+        xy = np.asarray(xy)[:, :2]
+        true_groups = _group_indices(true_inv)
+        pred_groups = _group_indices(pred_inv)
+
+        def diameter(idx):
+            if len(idx) < min_points:
+                return np.nan
+            pts = xy[idx]
+            return 2.0 * np.percentile(np.linalg.norm(pts - pts.mean(axis=0), axis=1), percentile)
+
+        matches["true_diameter"] = [diameter(true_groups[r]) for r, _, _ in matched]
+        matches["pred_diameter"] = [diameter(pred_groups[c]) for _, c, _ in matched]
+        matches["size_ratio"] = matches["pred_diameter"] / matches["true_diameter"]
+        ratios = matches["size_ratio"].dropna().to_numpy(dtype=float)
+
+    q25, q50, q75 = np.percentile(ratios, [25, 50, 75]) if len(ratios) else (np.nan, np.nan, np.nan)
+    return {
+        "precision": precision, "recall": recall, "f1": f1, "tp": tp, "fp": fp, "fn": fn,
+        "n_true_domains": n_true, "n_pred_clusters": n_pred,
+        "n_split": n_split, "n_merged": n_merged,
+        "frac_clustered": float(np.mean(pred_labels != -1)) if len(pred_labels) else 0.0,
+        "matches": matches,
+        "median_size_ratio": float(q50), "size_ratio_q25": float(q25), "size_ratio_q75": float(q75),
+    }
+
+
+def _group_indices(codes):
+    """[indices of the points with code 0, code 1, ...] for an integer code array (one sort, no per-group mask)."""
+    order = np.argsort(codes, kind="stable")
+    counts = np.bincount(codes)
+    return np.split(order, np.cumsum(counts)[:-1])
+
+
+def _size_cost_from_labels(xy, labels, gt_target, min_points=10, percentile=75.0, continent_multiple=4.0):
+    """
+    domain_size_cost's value for an existing clustering (same placeholder and
+    continent rules), plus the plain mean diameter of the clusters with at
+    least min_points. Lets one DBSCAN run be scored by both objectives.
+
+    Returns:
+        (cost_nm, mean_diameter_nm, n_clusters); cost 1e5 and NaN if no cluster
+    """
+    valid = labels != -1
+    if not np.any(valid):
+        return 1e5, np.nan, 0
+    xy = xy[valid]
+    codes = np.unique(labels[valid], return_inverse=True)[1]
+    continent_cutoff = continent_multiple * gt_target
+    sizes, real = [], []
+    for idx in _group_indices(codes):
+        if len(idx) < min_points:
+            sizes.append(20.0)
+            continue
+        pts = xy[idx]
+        diameter = 2.0 * np.percentile(np.linalg.norm(pts - pts.mean(axis=0), axis=1), percentile)
+        real.append(diameter)
+        sizes.append(continent_cutoff * 5.0 if diameter > continent_cutoff else diameter)
+    return abs(float(np.mean(sizes)) - gt_target), (float(np.mean(real)) if real else np.nan), len(sizes)
+
+
+def domain_match_cost(eps, coords, true_labels, min_samples=8, iou_threshold=0.5, use_z=False):
+    """
+    Cost function for matched-domain calibration: 1 - F1 of match_domains.
+
+    Where domain_size_cost asks "are the clusters, on average, the right size?",
+    this asks "is each true domain found as its own cluster?". It cannot be
+    satisfied by a few clusters of the right mean size, by fragments cancelling
+    merged clusters, or by any set of clusters that are not the simulated domains.
+
+    Args:
+        eps:           DBSCAN neighbourhood radius in nm
+        coords:        (N, 3) array of [x, y, z] in nm
+        true_labels:   (N,) ground-truth cluster_label array (-1 = noise)
+        min_samples:   DBSCAN min_samples parameter
+        iou_threshold: forwarded to match_domains
+        use_z:         if True, cluster in 3D (XYZ); if False, 2D (XY only)
+
+    Returns:
+        float in [0, 1] (lower is better); 1.0 if DBSCAN found no cluster
+    """
+    fit_coords = coords[:, :3] if use_z else coords[:, :2]
+    labels = DBSCAN(eps=eps, min_samples=min_samples, n_jobs=-1).fit_predict(fit_coords)
+    if np.all(labels == -1):
+        return 1.0
+    return 1.0 - match_domains(true_labels, labels, iou_threshold=iou_threshold)["f1"]
+
+
+def score_dbscan_grid(df, eps_grid, min_samples_range, gt_target, use_z=False, iou_threshold=0.5,
+                      min_points=10, percentile=75.0, continent_multiple=4.0, share_neighbors=True):
+    """
+    Runs DBSCAN at every (eps, min_samples) of a grid on one localization table
+    and scores each clustering with BOTH calibration objectives: matched-domain
+    F1 (match_domains) and the size-matching cost (domain_size_cost's value).
+
+    Built to be usable on a whole nucleus (hundreds of thousands of
+    localizations), not only a crop: with share_neighbors, the neighbour search
+    -- nearly all of DBSCAN's run time -- is done once, at the largest eps, and
+    every (eps, min_samples) reuses that neighbour graph (DBSCAN on a
+    precomputed sparse distance graph gives the same clusters as DBSCAN on the
+    coordinates). The graph holds every pair of localizations within max(eps);
+    if that does not fit in memory, set share_neighbors=False (plain DBSCAN per
+    grid point, much slower) or lower the largest eps.
+
+    Args:
+        df:                 DataFrame with [x [nm], y [nm], z [nm], cluster_label]
+        eps_grid:           eps candidates in nm
+        min_samples_range:  min_samples candidates
+        gt_target:          ground-truth diameter in nm (for the size cost)
+        use_z:              if True, cluster in 3D (XYZ); if False, 2D (XY only)
+        iou_threshold:      forwarded to match_domains
+        min_points, percentile, continent_multiple: as in domain_size_cost
+        share_neighbors:    reuse one neighbour graph for the whole grid
+
+    Returns:
+        DataFrame, one row per (eps, min_samples): eps, min_samples, f1,
+        precision, recall, n_true_domains, n_pred_clusters, frac_clustered,
+        size_cost_nm, mean_diameter_nm
+    """
+    coords = df[["x [nm]", "y [nm]", "z [nm]"]].to_numpy()
+    true_labels = df["cluster_label"].to_numpy()
+    fit_coords = coords[:, :3] if use_z else coords[:, :2]
+    eps_grid = np.asarray(eps_grid, dtype=float)
+
+    graph = None
+    if share_neighbors:
+        from sklearn.neighbors import NearestNeighbors, sort_graph_by_row_values
+        nn = NearestNeighbors(radius=float(eps_grid.max()), n_jobs=-1).fit(fit_coords)
+        graph = nn.radius_neighbors_graph(fit_coords, mode="distance")  # includes each point itself (distance 0)
+        graph = sort_graph_by_row_values(graph, warn_when_not_sorted=False)
+
+    rows = []
+    for eps in eps_grid:
+        for min_samples in min_samples_range:
+            if len(coords) < min_samples:
+                continue
+            if graph is not None:
+                labels = DBSCAN(eps=eps, min_samples=min_samples, metric="precomputed", n_jobs=-1).fit_predict(graph)
+            else:
+                labels = DBSCAN(eps=eps, min_samples=min_samples, n_jobs=-1).fit_predict(fit_coords)
+            score = match_domains(true_labels, labels, iou_threshold=iou_threshold)
+            cost, mean_diameter, _ = _size_cost_from_labels(coords[:, :2], labels, gt_target, min_points,
+                                                            percentile, continent_multiple)
+            rows.append({"eps": float(eps), "min_samples": int(min_samples),
+                         **{k: score[k] for k in ("f1", "precision", "recall", "n_true_domains",
+                                                  "n_pred_clusters", "frac_clustered")},
+                         "size_cost_nm": cost, "mean_diameter_nm": mean_diameter})
+    return pd.DataFrame(rows)
+
+
+def _fit_calibration_curves(densities, epsilons, min_samples):
+    """eps = coef * density^exp (log-log fit) and min_samples = slope * density + intercept, with R^2 of each."""
+    dens = np.asarray(densities, dtype=float)
+    eps_arr = np.asarray(epsilons, dtype=float)
+    ms_arr = np.asarray(min_samples, dtype=float)
+
+    def r_squared(x, y):  # 0 for a constant series (no trend to explain), not NaN
+        return float(np.corrcoef(x, y)[0, 1] ** 2) if np.ptp(x) > 0 and np.ptp(y) > 0 else 0.0
+
+    eps_exp, eps_log_coef = np.polyfit(np.log10(dens), np.log10(eps_arr), 1)
+    ms_slope, ms_intercept = np.polyfit(dens, ms_arr, 1)
+    return {
+        "eps_coef": float(10 ** eps_log_coef), "eps_exp": float(eps_exp),
+        "eps_r_squared": r_squared(np.log10(dens), np.log10(eps_arr)),
+        "min_samples_slope": float(ms_slope), "min_samples_intercept": float(ms_intercept),
+        "min_samples_r_squared": r_squared(dens, ms_arr),
+    }
+
+
+def optimize_dbscan_domain_matching(fraction_dfs, calibration_area_nm2, gt_target=None,
+                                    min_samples_range=range(3, 21), eps_grid=None,
+                                    iou_threshold=0.5, f1_threshold=0.3, cost_threshold=50.0,
+                                    min_points=10, percentile=75.0, continent_multiple=4.0,
+                                    use_z=False, share_neighbors=True, verbose=True):
+    """
+    Matched-domain counterpart of optimize_dbscan_size_matching: for each
+    density fraction, the DBSCAN (eps, min_samples) with the highest
+    domain-detection F1 (match_domains), then the same calibration curves
+
+        eps = eps_coef * density^eps_exp
+        min_samples = min_samples_slope * density + min_samples_intercept
+
+    so cluster.cluster_dbscan_density_corrected can evaluate either result.
+
+    The search is a plain grid (score_dbscan_grid) rather than a grid plus
+    scalar refinement: F1 is piecewise constant in eps, and one shared
+    neighbour graph per fraction makes the whole grid cheap enough to run on an
+    entire simulated nucleus as well as on a crop. fraction_dfs can be either;
+    calibration_area_nm2 must be the matching area (mask area for a nucleus,
+    in-mask crop area for a crop).
+
+    Every grid point is scored with the size-matching cost too, so the result
+    also carries the size-matching optimum ON THE SAME GRID AND DATA
+    ('size_matching'), which is what compare_calibration_objectives needs for a
+    like-for-like comparison. Ties in F1 are broken by the lower size cost.
+
+    A fraction enters the curve fits only if its best F1 reaches f1_threshold:
+    an (eps, min_samples) that finds almost no domain is not an optimum worth
+    fitting, however it ranks against its neighbours. If fewer than two
+    fractions pass, no curve is fitted ('densities' has < 2 entries) -- that
+    means the simulated ground truth is not recoverable by DBSCAN on this grid
+    (see diagnose_domain_packing), not that the search failed.
+
+    Args:
+        fraction_dfs:          list of DataFrames, one per density fraction,
+                               each with [x [nm], y [nm], z [nm], cluster_label]
+        calibration_area_nm2:  area in nm^2 used to compute density
+        gt_target:             ground-truth diameter in nm for the size cost; if
+                               None, calculate_geometric_gt_target(fraction_dfs[0])
+        min_samples_range:     min_samples candidates
+        eps_grid:              eps candidates in nm (default 10..220 in steps of
+                               15, optimize_dbscan_size_matching's coarse grid)
+        iou_threshold:         forwarded to match_domains
+        f1_threshold:          minimum best F1 for a fraction to enter the fits
+        cost_threshold:        size-matching's own inclusion rule (nm), applied
+                               to the 'size_matching' sub-result
+        min_points, percentile, continent_multiple: as in domain_size_cost
+        use_z:                 if True, cluster in 3D (XYZ); if False, 2D (XY only)
+        share_neighbors:       see score_dbscan_grid
+        verbose:               print per-fraction progress and a summary
+
+    Returns:
+        dict with keys:
+            'objective': 'domain_matching', 'gt_target', 'iou_threshold', 'f1_threshold'
+            'eps_coef', 'eps_exp', 'eps_r_squared',
+            'min_samples_slope', 'min_samples_intercept', 'min_samples_r_squared'
+            'densities', 'best_epsilons', 'best_min_samples', 'best_f1s':
+                fractions that passed f1_threshold (used in the fits)
+            'all_densities', 'all_epsilons', 'all_min_samples', 'all_f1s',
+            'all_precisions', 'all_recalls': every fraction
+            'size_matching': the same layout for the size-matching optimum of the
+                same grid ('all_size_errors' / 'best_size_errors' instead of F1)
+            'grid': DataFrame of every (fraction, eps, min_samples) score
+                (score_dbscan_grid's columns + fraction_index, density)
+    """
+    if gt_target is None:
+        gt_target = calculate_geometric_gt_target(fraction_dfs[0], min_points=min_points, percentile=percentile)
+    eps_grid = np.arange(10, 225, 15.0) if eps_grid is None else np.asarray(eps_grid, dtype=float)
+    min_samples_list = list(min_samples_range)
+
+    if verbose:
+        print(f"Starting (eps, min_samples) grid scored by DOMAIN MATCHING and size matching over "
+              f"{len(fraction_dfs)} fractions [{'3D (XYZ)' if use_z else '2D (XY)'}]: IoU >= {iou_threshold}, "
+              f"target diameter {gt_target:.1f} nm, {len(eps_grid)} eps in [{eps_grid[0]:.0f}, {eps_grid[-1]:.0f}] nm "
+              f"x {len(min_samples_list)} min_samples in [{min_samples_list[0]}, {min_samples_list[-1]}]...")
+
+    match = {k: [] for k in ("densities", "epsilons", "min_samples", "f1s", "precisions", "recalls")}
+    size = {k: [] for k in ("densities", "epsilons", "min_samples", "size_errors")}
+    grids = []
+    for i, df in enumerate(fraction_dfs):
+        if len(df) < min(min_samples_list):
+            if verbose:
+                print(f"Fraction {i+1}/{len(fraction_dfs)}: Skipped (too few localisations)")
+            continue
+        density = len(df) / calibration_area_nm2
+        start = time.perf_counter()
+        grid = score_dbscan_grid(df, eps_grid, min_samples_list, gt_target, use_z=use_z,
+                                 iou_threshold=iou_threshold, min_points=min_points, percentile=percentile,
+                                 continent_multiple=continent_multiple, share_neighbors=share_neighbors)
+        grids.append(grid.assign(fraction_index=i, density=density))
+
+        m = grid.sort_values(["f1", "size_cost_nm"], ascending=[False, True]).iloc[0]
+        s = grid.sort_values(["size_cost_nm", "f1"], ascending=[True, False]).iloc[0]
+        for k, v in zip(match, (density, m["eps"], int(m["min_samples"]), m["f1"], m["precision"], m["recall"])):
+            match[k].append(v)
+        for k, v in zip(size, (density, s["eps"], int(s["min_samples"]), s["size_cost_nm"])):
+            size[k].append(v)
+        if verbose:
+            print(f"Fraction {i+1}/{len(fraction_dfs)}: {len(df):,} locs, {int(m['n_true_domains'])} true domains "
+                  f"[{time.perf_counter() - start:.0f}s]\n"
+                  f"    domain matching: eps {m['eps']:.0f} nm, min_samples {int(m['min_samples'])} -> F1 {m['f1']:.3f} "
+                  f"(P {m['precision']:.2f}, R {m['recall']:.2f}), {int(m['n_pred_clusters'])} clusters, "
+                  f"size cost {m['size_cost_nm']:.1f} nm\n"
+                  f"    size matching:   eps {s['eps']:.0f} nm, min_samples {int(s['min_samples'])} -> F1 {s['f1']:.3f} "
+                  f"(P {s['precision']:.2f}, R {s['recall']:.2f}), {int(s['n_pred_clusters'])} clusters, "
+                  f"size cost {s['size_cost_nm']:.1f} nm")
+
+    def assemble(every, passed, score_key):
+        res = {"eps_coef": 0.0, "eps_exp": 0.0, "eps_r_squared": 0.0,
+               "min_samples_slope": 0.0, "min_samples_intercept": 0.0, "min_samples_r_squared": 0.0,
+               "densities": [v for v, p in zip(every["densities"], passed) if p],
+               "best_epsilons": [v for v, p in zip(every["epsilons"], passed) if p],
+               "best_min_samples": [v for v, p in zip(every["min_samples"], passed) if p],
+               f"best_{score_key}": [v for v, p in zip(every[score_key], passed) if p],
+               **{f"all_{k}": v for k, v in every.items()}}
+        if sum(passed) >= 2:
+            res.update(_fit_calibration_curves(res["densities"], res["best_epsilons"], res["best_min_samples"]))
+        return res
+
+    result = {"objective": "domain_matching", "gt_target": gt_target,
+              "iou_threshold": iou_threshold, "f1_threshold": f1_threshold}
+    result.update(assemble(match, [f >= f1_threshold for f in match["f1s"]], "f1s"))
+    result["size_matching"] = {"objective": "size_matching (grid)", "gt_target": gt_target,
+                               **assemble(size, [e < cost_threshold for e in size["size_errors"]], "size_errors")}
+    result["grid"] = pd.concat(grids, ignore_index=True) if grids else pd.DataFrame()
+
+    if verbose:
+        n_pass = len(result["densities"])
+        if n_pass < 2:
+            print(f"\nNo domain-matching curve: {n_pass}/{len(match['f1s'])} fractions reached F1 >= {f1_threshold} "
+                  f"(best F1 {max(match['f1s'], default=0.0):.3f}). The simulated domains are not recoverable "
+                  f"by DBSCAN on this grid.")
+        else:
+            print(f"\nDomain-matching calibration ({n_pass}/{len(match['f1s'])} fractions with F1 >= {f1_threshold}):")
+            print(f"  Eps         = {result['eps_coef']:.2f} * Density^{result['eps_exp']:.2f}  "
+                  f"(R² = {result['eps_r_squared']:.4f})")
+            print(f"  min_samples = {result['min_samples_slope']:.4g} * Density + "
+                  f"{result['min_samples_intercept']:.2f}  (R² = {result['min_samples_r_squared']:.4f})")
+    return result
+
+
+def compare_calibration_objectives(fraction_dfs, calibration_area_nm2, size_result, match_result,
+                                   gt_target=None, use_z=False, iou_threshold=0.5, min_points=10,
+                                   percentile=75.0):
+    """
+    Scores the size-matching and the domain-matching optimum of every density
+    fraction with the same set of measurements, so the two objectives can be
+    compared directly. Each method is evaluated at its own per-fraction optimum
+    ('all_epsilons' / 'all_min_samples'), not at its fitted curve: this compares
+    what each objective picks, before any curve fitting.
+
+    Args:
+        fraction_dfs:          the fractions BOTH results were optimised on
+                               (whole nucleus or crop)
+        calibration_area_nm2:  area in nm^2 used to compute density
+        size_result:           output of optimize_dbscan_size_matching, or
+                               optimize_dbscan_domain_matching(...)['size_matching']
+        match_result:          output of optimize_dbscan_domain_matching
+        gt_target:             ground-truth diameter in nm (default: size_result's)
+        use_z, iou_threshold, min_points, percentile: as in the optimisers
+
+    Returns:
+        DataFrame, one row per (fraction, method), with columns:
+            method ('size matching' | 'domain matching'), density_per_um2, n_locs,
+            eps, min_samples,
+            f1, precision, recall, n_true_domains, n_pred_clusters, clusters_per_domain,
+            n_split, n_merged, frac_clustered,
+            mean_diameter_nm (clusters with >= min_points; NaN if none), diameter_ratio
+            (mean_diameter_nm / gt_target), size_cost_nm (the size-matching objective),
+            median_size_ratio, size_ratio_q25, size_ratio_q75 (predicted / true
+            diameter over the matched domains), n_size_ratios (how many matched
+            domains that median rests on)
+    """
+    gt_target = size_result["gt_target"] if gt_target is None else gt_target
+    rows = []
+    for df in fraction_dfs:
+        coords = df[["x [nm]", "y [nm]", "z [nm]"]].to_numpy()
+        true_labels = df["cluster_label"].to_numpy()
+        density = len(coords) / calibration_area_nm2
+        fit_coords = coords[:, :3] if use_z else coords[:, :2]
+
+        for method, res in (("size matching", size_result), ("domain matching", match_result)):
+            hit = np.flatnonzero(np.isclose(res["all_densities"], density, rtol=1e-9))
+            if len(hit) == 0:  # this objective produced nothing for this fraction
+                continue
+            eps, min_samples = float(res["all_epsilons"][hit[0]]), int(res["all_min_samples"][hit[0]])
+            labels = DBSCAN(eps=eps, min_samples=min_samples, n_jobs=-1).fit_predict(fit_coords)
+            score = match_domains(true_labels, labels, xy=coords, iou_threshold=iou_threshold,
+                                  min_points=min_points, percentile=percentile)
+            cost, mean_diameter, _ = _size_cost_from_labels(coords[:, :2], labels, gt_target, min_points, percentile)
+
+            row = {"method": method, "density_per_um2": density * 1e6, "n_locs": len(coords),
+                   "eps": eps, "min_samples": min_samples}
+            row.update({k: score[k] for k in ("f1", "precision", "recall", "n_true_domains", "n_pred_clusters")})
+            row["clusters_per_domain"] = score["n_pred_clusters"] / max(score["n_true_domains"], 1)
+            row.update({k: score[k] for k in ("n_split", "n_merged", "frac_clustered")})
+            row.update({"mean_diameter_nm": mean_diameter, "diameter_ratio": mean_diameter / gt_target,
+                        "size_cost_nm": cost})
+            row.update({k: score[k] for k in ("median_size_ratio", "size_ratio_q25", "size_ratio_q75")})
+            row["n_size_ratios"] = int(score["matches"]["size_ratio"].notna().sum())
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def plot_objective_comparison(table, title=None, iou_threshold=0.5):
+    """
+    Size matching vs domain matching, panel by panel, from the table of
+    compare_calibration_objectives. Top row: is each simulated domain found
+    (F1, recall, precision, clusters per true domain)? Bottom row: is its size
+    right (mean cluster diameter and matched-pair diameter, both relative to
+    ground truth), and which parameters each objective chose.
+
+    Args:
+        table:         output of compare_calibration_objectives
+        title:         optional figure title
+        iou_threshold: IoU used for the matching (for the panel title only)
+
+    Returns:
+        the matplotlib Figure
+    """
+    styles = {"size matching": dict(color="#eb6834", marker="o"),
+              "domain matching": dict(color="#2a78d6", marker="s")}
+    panels = [
+        ("f1", f"Domain-detection F1 (IoU ≥ {iou_threshold})", (0, 1.02), 1.0),
+        ("recall", "Recall: true domains found", (0, 1.02), 1.0),
+        ("precision", "Precision: clusters that are a true domain", (0, 1.02), 1.0),
+        ("clusters_per_domain", "Clusters found per true domain", None, 1.0),
+        ("diameter_ratio", "Mean cluster diameter ÷ ground truth", None, 1.0),
+        ("median_size_ratio", "Matched domains: measured ÷ true diameter", None, 1.0),
+        ("eps", "Chosen eps (nm)", None, None),
+        ("min_samples", "Chosen min_samples", None, None),
+    ]
+    fig, axes = plt.subplots(2, 4, figsize=(17, 7.5), sharex=True)
+    for ax, (col, label, ylim, ideal) in zip(axes.ravel(), panels):
+        if ideal is not None:
+            ax.axhline(ideal, color="0.45", lw=1, ls=":", zorder=1)
+        for method, style in styles.items():
+            g = table[table["method"] == method].sort_values("density_per_um2")
+            if g.empty:
+                continue
+            ax.plot(g["density_per_um2"], g[col], lw=2, ms=6, mec="white", mew=1, label=method, zorder=3, **style)
+            if col == "median_size_ratio":  # interquartile range of the per-domain ratios
+                ok = g["median_size_ratio"].notna()
+                ax.vlines(g.loc[ok, "density_per_um2"], g.loc[ok, "size_ratio_q25"], g.loc[ok, "size_ratio_q75"],
+                          color=style["color"], lw=1.2, alpha=0.6, zorder=2)
+        ax.set_title(label, fontsize=10, loc="left")
+        if ylim is not None:
+            ax.set_ylim(*ylim)
+        elif ideal is not None:  # start at zero and keep the ideal line in view
+            ax.set_ylim(0, max(ax.get_ylim()[1], ideal * 1.15))
+        else:
+            ax.set_ylim(0, ax.get_ylim()[1] * 1.05)
+        if col == "median_size_ratio" and table[col].notna().sum() == 0:
+            ax.text(0.5, 0.5, "no matched domain\nlarge enough to measure", transform=ax.transAxes,
+                    ha="center", va="center", color="0.4", fontsize=9)
+        ax.grid(alpha=0.25, lw=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    for ax in axes[1]:
+        ax.set_xlabel("Localization density (locs/µm²)")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper right", bbox_to_anchor=(0.985, 1.0), ncol=2, frameon=False, fontsize=10)
+    fig.suptitle(title or "Calibration objective: size matching vs domain matching", x=0.01, ha="left", fontsize=12)
+    fig.text(0.01, 0.005, "Dotted line = ideal value. Each method is scored at its own optimum for that density "
+             "fraction; bars in the matched-domain panel are the interquartile range.", fontsize=8.5, color="0.35")
+    fig.tight_layout(rect=(0, 0.02, 1, 0.96))
+    plt.show()
+    return fig

@@ -2,8 +2,10 @@
 Step 05 -- pool cells and compare conditions (manuscript Fig. 6 and Fig. S3).
 
 Collects every cell's outputs from steps 01-04 into results/:
-    per_cell_summary.csv    one row per cell: localization counts, ME:AC ratio, per-mark
-                            nanodomain count / size / DBSCAN params, SNCR decay rates
+    per_cell_summary.csv    one row per cell: localization counts, ME:AC ratio, nucleolar area
+                            and fraction, per-mark nanodomain count (and per 100 um^2 of the
+                            density area: chromatin with EXCLUDE_NUCLEOLI) / size / DBSCAN
+                            params, SNCR decay rates
     nanodomains_all.csv     every nanodomain of every cell
     sncr_all.csv, radial_profiles_all.csv
     stats.csv               each condition vs CONDITION_ORDER[0]: n, mean, sd, median,
@@ -36,11 +38,19 @@ def collect(manifest):
         pre, clu = load_json(d / "preprocess.json"), load_json(d / "cluster.json")
         cell_fits = pd.read_csv(d / "sncr_fit.csv")
         rec = {k: pre[k] for k in ("cell_id", "condition", "mask_area_um2", "n_me3", "n_ac", "me3_ac_ratio")}
+        # nucleoli (step 01; a preprocess.json from before they were detected has none)
+        rec["chromatin_area_um2"] = pre.get("chromatin_area_um2", pre["mask_area_um2"])
+        rec["nucleoli_area_um2"] = pre.get("nucleoli_area_um2", np.nan)
+        rec["nucleolar_fraction"] = pre.get("nucleolar_fraction", np.nan)
         rec["calibration"] = clu["calibration"]
         for ch in C.CHANNELS:
             for k in ("n_nanodomains", "mean_bb_size_nm", "median_bb_size_nm", "mean_diameter_nm",
                       "frac_locs_clustered", "density_per_um2", "eps", "min_samples", "extrapolated"):
                 rec[f"{ch}_{k}"] = clu[ch][k]
+            # nanodomains per area, over the same area as the density (step 03: chromatin or whole mask)
+            chromatin = str(clu[ch].get("density_area", "")).startswith("chromatin")
+            area = rec["chromatin_area_um2"] if chromatin else rec["mask_area_um2"]
+            rec[f"{ch}_nanodomains_per_100um2"] = clu[ch]["n_nanodomains"] / area * 100
             k = cell_fits[(cell_fits["ref_channel"] == ch) & (cell_fits["neighbors"] == C.SNCR_PRIMARY)]["k"]
             rec[f"{ch}_sncr_decay_rate"] = float(k.iloc[0]) if len(k) else np.nan
         per_cell.append(rec)
@@ -128,8 +138,9 @@ def main():
     fits.to_csv(out / "sncr_fits_all.csv", index=False)
     radial.to_csv(out / "radial_profiles_all.csv", index=False)
 
-    metrics = ["me3_ac_ratio"] + [f"{ch}_{m}" for ch in C.CHANNELS for m in
-                                  ("mean_bb_size_nm", "n_nanodomains", "sncr_decay_rate", "frac_locs_clustered")]
+    metrics = ["me3_ac_ratio", "nucleolar_fraction"] + [
+        f"{ch}_{m}" for ch in C.CHANNELS for m in ("mean_bb_size_nm", "n_nanodomains", "nanodomains_per_100um2",
+                                                   "sncr_decay_rate", "frac_locs_clustered")]
     stats_df = compare_conditions(per_cell, metrics)
     stats_df.to_csv(out / "stats.csv", index=False)
 

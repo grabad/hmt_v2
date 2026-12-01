@@ -6,7 +6,7 @@ Output layout (under config.OUTPUT_DIR):
     manifest.csv                     one row per cell: cell_id, condition, input paths
     cells/<cell_id>/                 everything about one nucleus
         me3_masked.parquet, ac_masked.parquet     masked localizations       (01)
-        mask.npz                                  mask, contour bands, origin (01)
+        mask.npz                                  mask, contour bands, nucleoli, origin (01)
         preprocess.json, qc_*.png                                             (01)
         <ch>_clustered.parquet, <ch>_nanodomains.csv, cluster.json            (03)
         radial_profile.csv, sncr.csv, sncr_fit.csv, spatial.png               (04)
@@ -125,10 +125,18 @@ def load_manifest(args=None):
 
 
 def load_cell(cell_id):
-    """Masked localizations + mask geometry written by 01_preprocess."""
+    """
+    Masked localizations + mask geometry written by 01_preprocess.
+
+    "nucleoli" is the bool nucleolus mask (same grid as binary_mask) and
+    "chromatin_area_nm2" the mask area without them. A mask.npz written before
+    nucleoli were detected doesn't have them; they are then found from the saved
+    localizations with the current config, which gives the same result step 01
+    now would.
+    """
     d = cells_root() / cell_id
     geom = np.load(d / "mask.npz")
-    return {
+    cell = {
         "me3": pd.read_parquet(d / "me3_masked.parquet"),
         "ac": pd.read_parquet(d / "ac_masked.parquet"),
         "binary_mask": geom["binary_mask"],
@@ -138,6 +146,40 @@ def load_cell(cell_id):
         "bin_nm": float(geom["bin_nm"]),
         "area_nm2": float(geom["area_nm2"]),
     }
+    if "nucleoli" in geom.files:
+        cell["nucleoli"] = geom["nucleoli"].astype(bool)
+    else:
+        cell["nucleoli"] = hmt.preprocess.detect_nucleoli(
+            cell["me3"], cell["ac"], cell["binary_mask"], cell["x_min"], cell["y_min"], bin_size=cell["bin_nm"],
+            sigma=C.MASK_SIGMA, rel_density=C.NUCLEOLUS_REL_DENSITY, min_area_um2=C.NUCLEOLUS_MIN_AREA_UM2)
+    cell["chromatin_area_nm2"] = cell["area_nm2"] - float(cell["nucleoli"].sum()) * cell["bin_nm"] ** 2
+    return cell
+
+
+def density_area_nm2(cell, nucleoli_excluded):
+    """The density denominator: chromatin area if nucleoli are excluded, else the whole (filled) mask."""
+    return cell["chromatin_area_nm2"] if nucleoli_excluded else cell["area_nm2"]
+
+
+def cell_density_per_um2(pre):
+    """
+    Both marks' localizations per um^2 from a preprocess.json, over the same area step 03 uses: the
+    chromatin area with EXCLUDE_NUCLEOLI, else the whole mask. A preprocess.json written before nucleoli
+    were detected has only the whole-mask density, which is then used.
+    """
+    chromatin = C.EXCLUDE_NUCLEOLI and all(f"{ch}_chromatin_density_per_um2" in pre for ch in C.CHANNELS)
+    return sum(pre[f"{ch}_chromatin_density_per_um2" if chromatin else f"{ch}_density_per_um2"] for ch in C.CHANNELS)
+
+
+def measurement_bands(cell):
+    """
+    Contour bands for measurements over the nucleus (step 04's radial profile): with EXCLUDE_NUCLEOLI the
+    nucleolar pixels are set to -1, so each band's density is per chromatin pixel, as in the simulation.
+    The bands themselves still follow the nuclear envelope.
+    """
+    if not C.EXCLUDE_NUCLEOLI:
+        return cell["contour_bands"]
+    return hmt.preprocess.exclude_nucleoli(cell["contour_bands"], cell["nucleoli"])
 
 
 def calibration_key(cell_id, condition):

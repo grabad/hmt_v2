@@ -3,9 +3,11 @@ Step 03 -- density-corrected DBSCAN nanodomain clustering (Methods: "Nanodomain
 formation and measurement with DBSCAN").
 
 For each cell and mark:
-  1. density = localizations / nucleus mask area (same definition as the
-     calibration crop's), then eps and min_samples are read off that cell's
-     calibration curves (cluster_dbscan_density_corrected)
+  1. density = localizations / nucleus area (same definition as the
+     calibration crop's: the chromatin area, mask minus nucleoli, if the
+     calibration excluded nucleoli, else the whole filled mask), then eps and
+     min_samples are read off that cell's calibration curves
+     (cluster_dbscan_density_corrected)
   2. DBSCAN -> one cluster per nanodomain, noise = -1
   3. calculate_nanodomain_characteristics: per-nanodomain localization count,
      centroid, bounding-box size (mean of width and height -- the manuscript's
@@ -16,7 +18,7 @@ cluster.json (the eps/min_samples used, and whether this cell's density fell
 outside the calibrated range, i.e. the curve was extrapolated).
 """
 import config as C
-from common import (calibration_dir, calibration_key, cell_dir, hmt, load_cell, load_json,
+from common import (calibration_dir, calibration_key, cell_dir, density_area_nm2, hmt, load_cell, load_json,
                     load_manifest, log, parse_args, save_json)
 
 KEEP_COLUMNS = ["id", "frame", "x [nm]", "y [nm]", "z [nm]", "uncertainty [nm]", "centroid [nm]", "cluster_label"]
@@ -37,8 +39,11 @@ def cluster_cell(row):
         if calibration.get("use_z", C.USE_Z) != C.USE_Z:
             raise ValueError(f"{cal_path} was fit with use_z={calibration['use_z']} but config USE_Z={C.USE_Z}")
 
+        # density over the same area the calibration measured its crops on (calibrations from before
+        # nucleoli were detected have no flag and used the whole filled mask)
+        nucleoli_excluded = bool(calibration.get("nucleoli_excluded", False))
         clustered, params = hmt.cluster.cluster_dbscan_density_corrected(
-            cell[channel], calibration, cell["area_nm2"], use_z=C.USE_Z,
+            cell[channel], calibration, density_area_nm2(cell, nucleoli_excluded), use_z=C.USE_Z,
             min_eps=C.MIN_EPS_NM, min_min_samples=C.MIN_MIN_SAMPLES)
         nanodomains = hmt.cluster.calculate_nanodomain_characteristics(clustered, percentile=C.SIZE_PERCENTILE)
 
@@ -54,6 +59,7 @@ def cluster_cell(row):
         summary[channel] = {
             **params,
             "density_per_um2": params["density"] * 1e6,
+            "density_area": "chromatin (mask minus nucleoli)" if nucleoli_excluded else "whole mask",
             "calibrated_density_range_per_um2": [lo * 1e6, hi * 1e6],
             "extrapolated": extrapolated,
             "n_locs": len(clustered),

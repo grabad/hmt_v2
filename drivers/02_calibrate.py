@@ -6,10 +6,12 @@ condition, every cell, or the densest cell overall) and each mark:
   1. generate_nucleus: rebuild a simulated nucleus that matches the real one's
      radial distribution, within-domain point distribution (RDF/ADF) and
      inter-domain arrangement (g(r)/Ripley's L) -- with known per-localization
-     ground-truth domain labels
+     ground-truth domain labels. With EXCLUDE_NUCLEOLI the source cell's
+     nucleoli (step 01) are left empty in the simulation.
   2. crop a CROP_SIZE_NM square inside the nucleus whose density matches the
      simulated nucleus's mean density (so crop density and a real cell's
-     locs/mask-area are measured the same way)
+     locs/area are measured the same way; with EXCLUDE_NUCLEOLI the area is the
+     chromatin area, i.e. without nucleoli, in both)
   3. subsample the crop to DENSITY_FRACTIONS (fewer localizations, same domains)
   4. optimize_dbscan_size_matching: per fraction, the (eps, min_samples) whose
      DBSCAN clusters best match the ground-truth domain size; fit
@@ -30,16 +32,17 @@ import matplotlib.pyplot as plt
 from scipy.stats import linregress
 
 import config as C
-from common import (calibration_dir, calibration_key, capture_figures, hmt, load_cell, load_json,
-                    load_manifest, log, parse_args, save_json)
+from common import (calibration_dir, calibration_key, capture_figures, cell_density_per_um2, density_area_nm2, hmt,
+                    load_cell, load_json, load_manifest, log, parse_args, save_json)
 
 
 def calibration_sources(manifest):
-    """{calibration key: cell_id to calibrate on}, picking the densest cell where needed."""
-    dens = []
-    for _, row in manifest.iterrows():
-        pre = load_json(f"{C.OUTPUT_DIR}/cells/{row['cell_id']}/preprocess.json")
-        dens.append(pre["me3_density_per_um2"] + pre["ac_density_per_um2"])
+    """
+    {calibration key: cell_id to calibrate on}, picking the densest cell where needed (density over the area
+    step 03 measures it on, so the source cell tops the calibrated density range).
+    """
+    dens = [cell_density_per_um2(load_json(f"{C.OUTPUT_DIR}/cells/{cell_id}/preprocess.json"))
+            for cell_id in manifest["cell_id"]]
     manifest = manifest.assign(density=dens)
 
     if C.CALIBRATION_MODE == "per_cell":
@@ -147,22 +150,27 @@ def plot_size_vs_density(table, r2, gt_diameter, channel, path):
 
 
 def calibrate_channel(cell, channel, out, rng_seed):
-    log(f"  [{channel}] generate_nucleus (domain_scale={C.DOMAIN_SCALE_NM[channel]})")
+    log(f"  [{channel}] generate_nucleus (domain_scale={C.DOMAIN_SCALE_NM[channel]}, "
+        f"nucleoli {'excluded' if C.EXCLUDE_NUCLEOLI else 'filled'})")
     np.random.seed(rng_seed)  # spawn_nanodomains / add_noise_locs draw from NumPy's global state, not rng
     _, sim_df, info = hmt.simulate.generate_nucleus(
         cell[channel], cell["contour_bands"], cell["x_min"], cell["y_min"], px_size=cell["bin_nm"],
         domain_scale=C.DOMAIN_SCALE_NM[channel], noise_fraction=C.NOISE_FRACTION[channel],
-        seed_placement=C.SEED_PLACEMENT, rng=np.random.default_rng(rng_seed), verbose=True)
+        seed_placement=C.SEED_PLACEMENT, nucleoli=cell["nucleoli"] if C.EXCLUDE_NUCLEOLI else None,
+        rng=np.random.default_rng(rng_seed), verbose=True)
     sim_df.to_parquet(out / f"{channel}_simulated.parquet", index=False)
     with capture_figures(out / f"{channel}_pair_correlation"):
         hmt.visualize.plot_pair_correlation(info["pcf_real"], info["pcf_noisy"], r_domain=info["r_domain_nm"],
                                             color="green" if channel == "me3" else "red")
 
-    bounds, area_nm2 = choose_crop(sim_df, cell["binary_mask"], cell["x_min"], cell["y_min"], cell["bin_nm"],
+    # crop density = locs / area of the allowed region inside the crop, the same definition step 03 uses
+    crop_mask = cell["binary_mask"] & ~cell["nucleoli"] if C.EXCLUDE_NUCLEOLI else cell["binary_mask"]
+    bounds, area_nm2 = choose_crop(sim_df, crop_mask, cell["x_min"], cell["y_min"], cell["bin_nm"],
                                    C.CROP_SIZE_NM, C.CROP_MIN_INSIDE)
     crop_df = crop(sim_df, bounds)
+    nucleus_area = density_area_nm2(cell, C.EXCLUDE_NUCLEOLI)
     log(f"  [{channel}] crop {bounds[1] - bounds[0]:.0f} nm square: {len(crop_df):,} locs, "
-        f"{len(crop_df) / area_nm2 * 1e6:.0f} locs/um^2 (nucleus mean {len(sim_df) / cell['area_nm2'] * 1e6:.0f})")
+        f"{len(crop_df) / area_nm2 * 1e6:.0f} locs/um^2 (nucleus mean {len(sim_df) / nucleus_area * 1e6:.0f})")
 
     packing = hmt.calibrate.diagnose_domain_packing(crop_df, domain_scale=C.DOMAIN_SCALE_NM[channel], use_z=C.USE_Z)
     log(f"  [{channel}] {packing['n_domains']} GT domains in crop, "
@@ -188,6 +196,8 @@ def calibrate_channel(cell, channel, out, rng_seed):
         "calibration_area_nm2": area_nm2,
         "crop_bounds_nm": bounds,
         "use_z": C.USE_Z,
+        "nucleoli_excluded": bool(C.EXCLUDE_NUCLEOLI),  # step 03 measures density over the same area
+        "source_nucleoli_area_um2": float(cell["area_nm2"] - cell["chromatin_area_nm2"]) / 1e6,
         "density_fractions": C.DENSITY_FRACTIONS,
         "min_samples_range": list(C.MIN_SAMPLES_RANGE),
         "generate_nucleus": {k: v for k, v in info.items() if np.isscalar(v) or v is None},

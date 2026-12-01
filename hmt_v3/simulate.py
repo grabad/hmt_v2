@@ -18,6 +18,13 @@ estimated noise fraction. The building blocks are exposed for custom scenes:
 Simulated DataFrames carry "x [nm]", "y [nm]", "z [nm]" and a ground-truth
 "cluster_label" (domain id; -1 = background noise).
 
+Nucleoli: the nucleus mask has its holes filled, so without further input the
+simulation fills nucleoli with chromatin. Pass the reference nucleus's nucleoli
+(preprocess.detect_nucleoli) as `nucleoli=` to generate_nucleus /
+generate_nucleus_two_scale and they are left empty: no seeds, domain
+localizations or background in them, and g(r) is measured over the chromatin
+area only, for the real and the simulated nucleus alike.
+
 Randomness: generate_nucleus / place_seeds_matched / place_seeds_thomas take an
 `rng` (np.random.Generator), but spawn_nanodomains, add_noise_locs,
 add_sim_noise, place_seeds and make_grid_seeds draw from the global np.random
@@ -28,7 +35,9 @@ import pandas as pd
 
 from .measure import (calculate_geometric_gt_target, estimate_n_domains_from_g, estimate_noise_fraction,
                       estimate_noise_fraction_from_pcf, extract_empirical_parameters, extract_n_locs_from_rdf,
-                      extract_radial_density_profile, fit_thomas_parameters, measure_pair_correlation)
+                      extract_radial_density_profile, fit_axial_width, fit_thomas_parameters, fit_two_scale_g,
+                      measure_pair_correlation)
+from .preprocess import exclude_nucleoli
 
 _default_bins = np.arange(100)
 # rdf is a per-ring density (locs/nm^2); spawn_nanodomains weights it by ring area.
@@ -367,7 +376,17 @@ def place_seeds_thomas(contour_bands, band_density_profile, z_by_band, global_z,
 
 # --- Nanodomains and background --------------------------------------------------
 
-def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step=10, start_label=0):
+def _in_mask(x, y, mask, x_min, y_min, px_size):
+    """True where (x, y) falls on a True pixel of mask (indexed [x_bin, y_bin], origin x_min, y_min)."""
+    xi = np.floor((np.asarray(x) - x_min) / px_size).astype(int)
+    yi = np.floor((np.asarray(y) - y_min) / px_size).astype(int)
+    ok = (xi >= 0) & (xi < mask.shape[0]) & (yi >= 0) & (yi < mask.shape[1])
+    ok[ok] = mask[xi[ok], yi[ok]]
+    return ok
+
+
+def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step=10, start_label=0,
+                      mask=None, x_min=0.0, y_min=0.0, px_size=50.0, max_rounds=10):
     """
     Spawns localizations around each seed using Poisson-sampled counts.
 
@@ -375,6 +394,13 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
     actual count from Poisson(n_locs), giving realistic domain-to-domain
     variability. Use measure.extract_n_locs_from_rdf to derive n_locs from real
     data. Draws from the global np.random state.
+
+    With a mask, localizations that land outside it (beyond the nuclear edge, or
+    in a nucleolus once exclude_nucleoli has punched it out) are redrawn around
+    the same seed, up to max_rounds times, then dropped. A domain next to a
+    nucleolus then keeps its localizations on the chromatin side instead of
+    spilling into the nucleolus. Without a mask (default) nothing is checked,
+    and the random draws are exactly those of earlier versions.
 
     Args:
         seeds:       (N, 3) array or list of [x, y, z] seed coordinates in nm
@@ -385,6 +411,11 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
         step:        bin width in nm
         start_label: first cluster_label value (increment to avoid collisions
                      when concatenating multiple spawn_nanodomains calls)
+        mask:        optional 2D bool array [x_bin, y_bin] of allowed pixels,
+                     e.g. exclude_nucleoli(contour_bands, nucleoli) >= 0
+        x_min, y_min:mask origin in nm (preprocess.mask_origin)
+        px_size:     mask pixel size in nm
+        max_rounds:  redraw attempts for localizations outside the mask
 
     Returns:
         pd.DataFrame with columns [x [nm], y [nm], z [nm], cluster_label]
@@ -403,6 +434,19 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
     rdf_prob = rdf_prob / rdf_prob.sum()
     adf_prob = adf / adf.sum()
 
+    def draw(seed, count):
+        r_bins   = np.random.choice(len(rdf), size=count, p=rdf_prob)
+        z_bins   = np.random.choice(len(adf), size=count, p=adf_prob)
+        r        = (r_bins + np.random.rand(count)) * step
+        z_offset = (z_bins + np.random.rand(count)) * step
+        theta    = np.random.rand(count) * 2 * np.pi
+        z_sign   = np.random.choice([-1, 1], size=count)
+        return np.column_stack([
+            seed[0] + r * np.cos(theta),
+            seed[1] + r * np.sin(theta),
+            seed[2] + z_sign * z_offset,
+        ])
+
     all_coords = []
 
     for cluster_id, seed in enumerate(seeds, start=start_label):
@@ -410,20 +454,19 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
         if count == 0:
             continue
 
-        r_bins   = np.random.choice(len(rdf), size=count, p=rdf_prob)
-        z_bins   = np.random.choice(len(adf), size=count, p=adf_prob)
-        r        = (r_bins + np.random.rand(count)) * step
-        z_offset = (z_bins + np.random.rand(count)) * step
-        theta    = np.random.rand(count) * 2 * np.pi
-        z_sign   = np.random.choice([-1, 1], size=count)
+        xyz = draw(seed, count)
+        if mask is not None:
+            outside = ~_in_mask(xyz[:, 0], xyz[:, 1], mask, x_min, y_min, px_size)
+            for _ in range(max_rounds):
+                if not outside.any():
+                    break
+                xyz[outside] = draw(seed, int(outside.sum()))
+                outside = ~_in_mask(xyz[:, 0], xyz[:, 1], mask, x_min, y_min, px_size)
+            xyz = xyz[~outside]
+            if len(xyz) == 0:
+                continue
 
-        coords = np.column_stack([
-            seed[0] + r * np.cos(theta),
-            seed[1] + r * np.sin(theta),
-            seed[2] + z_sign * z_offset,
-            np.full(count, cluster_id),
-        ])
-        all_coords.append(coords)
+        all_coords.append(np.column_stack([xyz, np.full(len(xyz), cluster_id)]))
 
     data = np.vstack(all_coords)
     return pd.DataFrame(data, columns=["x [nm]", "y [nm]", "z [nm]", "cluster_label"])
@@ -523,7 +566,7 @@ def add_sim_noise(sim_df, noise_fraction=0.1):
 def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                      step=10, px_size=50.0, match_spacing=True, noise_mode="support",
                      noise_fraction=None, domain_scale=None, seed_placement="thomas",
-                     rng=None, verbose=True):
+                     nucleoli=None, rng=None, verbose=True):
     """
     Reconstructs a simulated single-channel nucleus that matches a real cell in
     three respects, using only density-independent measurements:
@@ -587,6 +630,14 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                        "inhibition": radial placement with a hard-core spacing read
                           from an L(r) - r dispersion trough (needs match_spacing).
                        "poisson": independent radial placement.
+        nucleoli:      optional 2D bool array (preprocess.detect_nucleoli of the real
+                       nucleus, same grid as contour_bands). Nucleoli become the
+                       negative of the simulation: their pixels are removed from the
+                       bands (exclude_nucleoli), so the radial profile is a density per
+                       chromatin area, no seed or background point lands in them, domain
+                       localizations that fall in them (or past the nuclear edge) are
+                       redrawn, and every g(r), real and simulated, uses the chromatin
+                       area as its window. None (default) = the filled mask, as before.
         rng:           optional np.random.Generator for seed placement. Not fully
                        reproducible on its own: spawn_nanodomains and
                        add_noise_locs draw from the global np.random state, so
@@ -602,7 +653,11 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                     pcf_reference. Compare pcf_noisy against pcf_real to judge noise.
     """
     rng = np.random.default_rng() if rng is None else rng
+    n_nucleolar_px = 0 if nucleoli is None else int(np.count_nonzero(np.asarray(nucleoli) & (contour_bands >= 0)))
+    contour_bands = exclude_nucleoli(contour_bands, nucleoli)
     mask = contour_bands >= 0
+    # with nucleoli, domain localizations are kept inside the chromatin area (see spawn_nanodomains)
+    spawn_mask = dict(mask=mask, x_min=x_min, y_min=y_min, px_size=px_size) if nucleoli is not None else {}
 
     rdf, adf = extract_empirical_parameters(df, sdis=sdis, step=step)
     profile = extract_radial_density_profile(df, contour_bands, x_min, y_min, bin_size=px_size)
@@ -640,7 +695,7 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     n_ref = max(1, int(round(len(df) / n_locs)))
     ref_seeds = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
                                     x_min, y_min, n_seeds=n_ref, px_size=px_size, rng=rng)
-    ref_domains = spawn_nanodomains(ref_seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step)
+    ref_domains = spawn_nanodomains(ref_seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step, **spawn_mask)
     pcf_ref = measure_pair_correlation(ref_domains, mask, x_min, y_min,
                                        r_max=sdis, dr=2 * step, px_size=px_size)
 
@@ -688,7 +743,7 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     if len(seeds) == 0:
         raise ValueError("Seed placement produced no seeds; check the radial profile.")
 
-    domains_df = spawn_nanodomains(seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step)
+    domains_df = spawn_nanodomains(seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step, **spawn_mask)
 
     if noise_mode == "uniform":
         noise_weights = None
@@ -727,6 +782,9 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
         "n_real": len(df),
         "n_domain_locs": len(domains_df),
         "n_noise": n_noise,
+        "nucleoli_excluded": nucleoli is not None,
+        "nucleoli_area_nm2": n_nucleolar_px * px_size ** 2,
+        "chromatin_area_nm2": float(mask.sum()) * px_size ** 2,
         "pcf_real": pcf_real,
         "pcf_domains": pcf_domains,
         "pcf_noisy": pcf_noisy,
@@ -736,6 +794,9 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     if verbose:
         src = "override" if noise_fraction is not None else "g(r)"
         thomas = f" | thomas sigma={sigma:.0f} nm, parents~{int(round(kappa_p*float(mask.sum())*px_size**2))}" if sigma else ""
+        if nucleoli is not None:
+            print(f"  nucleoli excluded: {n_nucleolar_px * px_size ** 2 / 1e6:.1f} um^2 "
+                  f"({n_nucleolar_px / max(n_nucleolar_px + mask.sum(), 1):.1%} of the nucleus)")
         print(f"  domains (locs/domain ratio): {n_domains}  | g(r) cross-check: {n_domains_g}  | domain scale ~{r_domain:.0f} nm")
         print(f"  seed placement: {placement_used}  | seeds placed: {len(seeds)}{thomas}")
         print(f"  noise fraction: {f_noise:.2f} ({src})  | g(r): {f_noise_g:.2f}  heuristic: {f_noise_heuristic:.2f}")
@@ -818,3 +879,238 @@ def simulate_single_domain_scene(domain_diameter_nm=150.0, n_domain_locs=300,
 
     scene_area_nm2 = scene_size_nm ** 2
     return scene_df, true_diameter_nm, scene_area_nm2
+
+
+# --- Two-scale nucleus (separable ground-truth domains) ---------------------------
+
+def _scatter_in_mask(centres, counts, sigma_xy, sigma_z, mask, x_min, y_min, px_size, rng, max_rounds=10):
+    """
+    Gaussian offspring around each centre ([x, y, z]; counts[i] points for centre
+    i), with points that land outside the mask redrawn (up to max_rounds, then
+    dropped) so a domain at the nuclear edge keeps its localizations instead of
+    losing the half that spills out.
+
+    Returns:
+        (M, 3) coordinates and (M,) index of the centre each point belongs to
+    """
+    owner = np.repeat(np.arange(len(centres)), counts)
+    pts = np.empty((len(owner), 3), dtype=float)
+    todo = np.arange(len(owner))
+    for _ in range(max_rounds):
+        if len(todo) == 0:
+            break
+        c = centres[owner[todo]]
+        pts[todo, :2] = c[:, :2] + rng.normal(0.0, sigma_xy, size=(len(todo), 2))
+        pts[todo, 2] = c[:, 2] + rng.normal(0.0, sigma_z, size=len(todo))
+        todo = todo[~_in_mask(pts[todo, 0], pts[todo, 1], mask, x_min, y_min, px_size)]
+    keep = np.ones(len(owner), dtype=bool)
+    keep[todo] = False
+    return pts[keep], owner[keep]
+
+
+def generate_nucleus_two_scale(df, contour_bands, x_min, y_min, coverage=0.1, domain_fraction=None,
+                               uniform_fraction=0.0, min_separation_sigma=4.0, sigma_z=None,
+                               r_fit_max=500.0, dr=10.0, px_size=50.0, nucleoli=None, rng=None, verbose=True):
+    """
+    Simulated single-channel nucleus whose ground-truth nanodomains are
+    separate objects, built from the same real measurements as generate_nucleus
+    (radial density profile, pair correlation, z distribution) but with the
+    domain accounting corrected. generate_nucleus is unchanged; this is an
+    alternative to it.
+
+    What is different, and why:
+
+      1. Two scales instead of one. The real g(r) is fitted with a compact
+         component and a broader one (measure.fit_two_scale_g). Only the compact
+         component becomes ground-truth nanodomains; the broad one becomes a
+         mesoscale density modulation of the background. generate_nucleus puts
+         ALL excess g(r) inside domain_scale into "the domain", which makes
+         domains hundreds of nm wide and so numerous that they tile the nucleus.
+         The domain width is now read from the data (no domain_scale).
+      2. Domain count from the cluster-process identity. For a fraction phi of
+         localizations in domains with centre intensity kappa and width sigma,
+             g_domain(0) - 1 = a_domain = phi^2 / (4 pi sigma^2 kappa)
+         so kappa = phi^2 / (4 pi sigma^2 a_domain) and localizations per domain
+         = phi * N / (kappa * area). generate_nucleus keeps localizations per
+         domain fixed when background is added, which is where its simulated
+         clustering comes out weaker than the real one.
+      3. The domain fraction is a stated choice, not an estimate. g(r) fixes the
+         product (localizations per domain x phi) but not phi itself: the same
+         curve is produced by many poor, overlapping domains (phi -> 1) or few
+         rich, separate ones on a large background. Set it through `coverage`,
+         the area fraction of the nucleus inside domains (disks of radius
+         2 sigma): coverage = kappa * pi (2 sigma)^2 = phi^2 / a_domain. Low
+         coverage = separable ground truth.
+      4. Gaussian domain profile of width sigma in xy (the RDF is a pair
+         statistic, sqrt(2) wider than the profile; sampling it as a profile is
+         what broadens generate_nucleus's domains).
+      5. A fitted axial width per domain (measure.fit_axial_width) instead of
+         the all-pairs ADF, which spread each domain over the whole depth.
+         Centre z values are shrunk towards the mean so the simulated z
+         distribution keeps the real variance, and z is clipped to the real range.
+      6. Optional hard-core spacing between domain centres (min_separation_sigma),
+         so ground-truth domains do not overlap in xy by construction.
+      7. One rng drives everything (reproducible without np.random.seed).
+
+    Populations (fractions of the real localization count):
+        domains    phi_d = sqrt(coverage * a_domain)  (or domain_fraction)   label = domain id
+        mesoscale  phi_m = 1 - phi_d - uniform_fraction                      label = -1
+        uniform    uniform_fraction, radial-profile weighted                 label = -1
+    Domain and mesoscale centres both follow the real radial density profile.
+
+    Args:
+        df:            DataFrame with [x [nm], y [nm], z [nm]] from a single channel
+        contour_bands: 2D int array from create_radial_contours (mask = bands >= 0)
+        x_min, y_min:  mask origin in nm (preprocess.mask_origin)
+        coverage:      target area fraction inside domains (radius 2 sigma disks).
+                       The one free modelling choice; ignored if domain_fraction is given.
+        domain_fraction: fraction of localizations in domains (phi_d), overriding coverage
+        uniform_fraction: fraction of localizations that are structureless background
+        min_separation_sigma: hard-core distance between domain centres in units of
+                       sigma_domain (4 = disks of radius 2 sigma never overlap);
+                       None or 0 = independent (Poisson) centres
+        sigma_z:       axial width of a domain in nm; None = fit_axial_width
+        r_fit_max:     g(r) is measured and fitted out to this radius (nm)
+        dr:            g(r) bin width in nm
+        px_size:       pixel size in nm (must match contour_bands)
+        nucleoli:      optional 2D bool array (preprocess.detect_nucleoli of the real
+                       nucleus). They are removed from the bands (exclude_nucleoli), so
+                       nothing is placed in them, and the area, intensity and g(r) are
+                       those of the chromatin only. None = the filled mask, as before.
+        rng:           optional np.random.Generator
+        verbose:       print the fitted and derived parameters
+
+    Returns:
+        domains_df: DataFrame [x, y, z, cluster_label] -- domain localizations only
+        noisy_df:   DataFrame [x, y, z, cluster_label, mesoscale_label] -- everything;
+                    cluster_label -1 = not in a nanodomain, mesoscale_label = id of the
+                    mesoscale blob a background localization came from (-1 otherwise)
+        info:       dict of fitted / derived parameters (g_fit, sigma_domain_nm,
+                    sigma_meso_nm, sigma_z_nm, domain_fraction, coverage, n_domains,
+                    n_locs_per_domain, domain_diameter_nm, density_contrast, seeds, ...)
+                    and the pair correlations pcf_real and pcf_noisy
+    """
+    rng = np.random.default_rng() if rng is None else rng
+    n_nucleolar_px = 0 if nucleoli is None else int(np.count_nonzero(np.asarray(nucleoli) & (contour_bands >= 0)))
+    contour_bands = exclude_nucleoli(contour_bands, nucleoli)
+    mask = contour_bands >= 0
+    area = float(mask.sum()) * px_size ** 2
+    n_real = len(df)
+    lam = n_real / area
+
+    profile = extract_radial_density_profile(df, contour_bands, x_min, y_min, bin_size=px_size)
+    pcf_real = measure_pair_correlation(df, mask, x_min, y_min, r_max=r_fit_max, dr=dr, px_size=px_size)
+    fit = fit_two_scale_g(pcf_real, r_max=r_fit_max)
+    s_d, s_m, a_d, a_m = fit["sigma_domain"], fit["sigma_meso"], fit["a_domain"], fit["a_meso"]
+    if a_d <= 0:
+        raise ValueError("g(r) has no compact clustered component to build domains from")
+
+    # --- how many localizations are in domains (the modelling choice) ---
+    phi_max = 1.0 - uniform_fraction
+    if domain_fraction is None:
+        phi_d = min(float(np.sqrt(coverage * a_d)), phi_max)
+    else:
+        phi_d = min(float(domain_fraction), phi_max)
+    phi_m = max(phi_max - phi_d, 0.0)
+
+    kappa_d = phi_d ** 2 / (4.0 * np.pi * s_d ** 2 * a_d)
+    n_domains = max(1, int(round(kappa_d * area)))
+    n_locs = phi_d * n_real / n_domains
+    coverage_used = kappa_d * np.pi * (2.0 * s_d) ** 2
+
+    # --- axial model ---
+    z_real = df["z [nm]"].to_numpy(dtype=float)
+    axial = None
+    if sigma_z is None:
+        axial = fit_axial_width(df, r_close=2.0 * s_d, rng=rng)
+        sigma_z = axial["sigma_z"]
+    # centre z = real z with the within-structure spread taken back out (keeps the total variance)
+    shrink = np.sqrt(max(1.0 - sigma_z ** 2 / max(z_real.var(), 1e-9), 0.05))
+    z_mean = z_real.mean()
+    z_by_band, global_z = build_z_band_pools(df, contour_bands, x_min, y_min, bin_size=px_size)
+
+    def centre_z(seeds):
+        seeds[:, 2] = z_mean + (seeds[:, 2] - z_mean) * shrink
+        return seeds
+
+    # --- nanodomains ---
+    min_dist = min_separation_sigma * s_d if min_separation_sigma else None
+    seeds = centre_z(place_seeds_matched(contour_bands, profile, z_by_band, global_z, x_min, y_min,
+                                         n_seeds=n_domains, min_dist=min_dist, px_size=px_size, rng=rng))
+    if len(seeds) == 0:
+        raise ValueError("Seed placement produced no seeds; check the radial profile.")
+    n_locs_placed = phi_d * n_real / len(seeds)   # keep the domain total if the hard core packed fewer centres
+    pts, owner = _scatter_in_mask(seeds, rng.poisson(n_locs_placed, size=len(seeds)), s_d, sigma_z,
+                                  mask, x_min, y_min, px_size, rng)
+    domains_df = pd.DataFrame(pts, columns=["x [nm]", "y [nm]", "z [nm]"])
+    domains_df["cluster_label"] = owner.astype(float)
+    parts = [domains_df.assign(mesoscale_label=-1.0)]
+
+    # --- mesoscale modulation of the background ---
+    n_blobs = 0
+    if phi_m > 0 and a_m > 0:
+        kappa_m = phi_m ** 2 / (4.0 * np.pi * s_m ** 2 * a_m)
+        n_blobs = max(1, int(round(kappa_m * area)))
+        blobs = centre_z(place_seeds_matched(contour_bands, profile, z_by_band, global_z, x_min, y_min,
+                                             n_seeds=n_blobs, px_size=px_size, rng=rng))
+        pts, owner = _scatter_in_mask(blobs, rng.poisson(phi_m * n_real / n_blobs, size=n_blobs), s_m, sigma_z,
+                                      mask, x_min, y_min, px_size, rng)
+        meso_df = pd.DataFrame(pts, columns=["x [nm]", "y [nm]", "z [nm]"])
+        meso_df["cluster_label"] = -1.0
+        meso_df["mesoscale_label"] = owner.astype(float)
+        parts.append(meso_df)
+    elif phi_m > 0:   # no broad component in g(r): the rest is structureless
+        uniform_fraction = uniform_fraction + phi_m
+        phi_m = 0.0
+
+    # --- structureless background (radial-profile weighted) ---
+    n_uniform = int(round(uniform_fraction * n_real))
+    if n_uniform > 0:
+        u = place_seeds_matched(contour_bands, profile, z_by_band, global_z, x_min, y_min,
+                                n_seeds=n_uniform, px_size=px_size, rng=rng)
+        uni_df = pd.DataFrame(u, columns=["x [nm]", "y [nm]", "z [nm]"])
+        uni_df["cluster_label"] = -1.0
+        uni_df["mesoscale_label"] = -1.0
+        parts.append(uni_df)
+
+    noisy_df = pd.concat(parts, ignore_index=True)
+    for part in (domains_df, noisy_df):
+        part["z [nm]"] = part["z [nm]"].clip(z_real.min(), z_real.max())
+
+    pcf_noisy = measure_pair_correlation(noisy_df, mask, x_min, y_min, r_max=r_fit_max, dr=dr, px_size=px_size)
+
+    # localization density inside a domain's 2-sigma disk relative to its surroundings
+    inside = 0.8647 * n_locs_placed / (np.pi * (2.0 * s_d) ** 2)
+    contrast = (inside + (1.0 - phi_d) * lam) / max((1.0 - phi_d) * lam, 1e-12)
+
+    info = {
+        "model": "two_scale", "g_fit": fit, "axial_fit": axial,
+        "sigma_domain_nm": s_d, "sigma_meso_nm": s_m, "sigma_z_nm": float(sigma_z),
+        "a_domain": a_d, "a_meso": a_m,
+        "domain_diameter_nm": fit["domain_diameter_nm"],
+        "domain_fraction": phi_d, "mesoscale_fraction": phi_m, "uniform_fraction": uniform_fraction,
+        "f_noise": 1.0 - phi_d,
+        "coverage": coverage_used, "n_domains": n_domains, "n_seeds_placed": len(seeds),
+        "n_locs_per_domain": n_locs_placed, "n_mesoscale_blobs": n_blobs,
+        "min_dist_nm": min_dist, "density_contrast": float(contrast),
+        "seeds": seeds, "n_real": n_real, "n_domain_locs": len(domains_df), "n_sim": len(noisy_df),
+        "nucleoli_excluded": nucleoli is not None, "nucleoli_area_nm2": n_nucleolar_px * px_size ** 2,
+        "chromatin_area_nm2": area,
+        "pcf_real": pcf_real, "pcf_noisy": pcf_noisy,
+    }
+    if verbose:
+        if nucleoli is not None:
+            print(f"  nucleoli excluded: {n_nucleolar_px * px_size ** 2 / 1e6:.1f} um^2 "
+                  f"({n_nucleolar_px / max(n_nucleolar_px + mask.sum(), 1):.1%} of the nucleus)")
+        print(f"  g(r) fit: compact sigma {s_d:.0f} nm (amplitude {a_d:.2f}, diameter {fit['domain_diameter_nm']:.0f} nm, "
+              f"{fit['excess_neighbours_domain']:.1f} excess neighbours) | mesoscale sigma {s_m:.0f} nm "
+              f"(amplitude {a_m:.2f}) | rms {fit['rms']:.3f}")
+        print(f"  domains: {phi_d:.0%} of localizations in {len(seeds):,} domains ({n_locs_placed:.0f} locs each), "
+              f"coverage {coverage_used:.2f}, density contrast {contrast:.1f}x, axial sigma {sigma_z:.0f} nm"
+              + (f", centres >= {min_dist:.0f} nm apart" if min_dist else ""))
+        if len(seeds) < n_domains:
+            print(f"  NOTE: the hard-core spacing fitted only {len(seeds):,} of {n_domains:,} centres; "
+                  f"localizations per domain were raised to keep the domain fraction.")
+        print(f"  background: {phi_m:.0%} in {n_blobs:,} mesoscale blobs, {uniform_fraction:.0%} structureless")
+        print(f"  real locs: {n_real:,} | simulated: {len(noisy_df):,} ({len(domains_df):,} in domains)")
+    return domains_df, noisy_df, info

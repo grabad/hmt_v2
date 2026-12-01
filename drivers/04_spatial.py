@@ -3,7 +3,9 @@ Step 04 -- per-cell spatial analysis (Methods: "Histone spatial association anal
 
 For each cell:
   1. radial profile (Fig. 3c, 6c/f): localization density of each mark in the
-     100 contour bands following the nuclear outline, 0 = core ... 99 = periphery
+     100 contour bands following the nuclear outline, 0 = core ... 99 = periphery.
+     With EXCLUDE_NUCLEOLI a band's density is per chromatin pixel (its nucleolar
+     pixels left out); radial_profile.csv also lists each band's nucleolar_fraction
   2. SNCR (Fig. 3d-f, 6b/e): around every nanodomain of one mark, the ratio of
      same-mark to other-mark neighbours within a growing radius r, for both
      neighbour definitions in SNCR_NEIGHBORS (nanodomain centroids, or
@@ -18,22 +20,35 @@ import numpy as np
 import pandas as pd
 
 import config as C
-from common import cell_dir, hmt, load_cell, load_manifest, log, parse_args, xyz_cols
+from common import cell_dir, hmt, load_cell, load_manifest, log, measurement_bands, parse_args, xyz_cols
 
 CENTROID_COLS = {2: ["centroid_x", "centroid_y"], 3: ["centroid_x", "centroid_y", "centroid_z"]}
 
 
 def radial_profile(cell, cell_id, condition):
+    # Bands follow the nuclear envelope; with EXCLUDE_NUCLEOLI each band's density is per chromatin pixel
+    # (nucleolar pixels left out of the denominator), so a band crossing a nucleolus isn't diluted by it.
+    bands = measurement_bands(cell)
+    filled = cell["contour_bands"]
+    n_bands = int(filled.max()) + 1
+    band_px = np.bincount(filled[filled >= 0], minlength=n_bands)
+    chromatin_px = np.bincount(bands[bands >= 0], minlength=n_bands)
     rows = []
     for channel in C.CHANNELS:
         profile = hmt.measure.extract_radial_density_profile(
-            cell[channel], cell["contour_bands"], cell["x_min"], cell["y_min"], bin_size=cell["bin_nm"])
-        peak = profile.max() if profile.max() > 0 else 1.0
+            cell[channel], bands, cell["x_min"], cell["y_min"], bin_size=cell["bin_nm"])
+        profile = np.pad(profile, (0, n_bands - len(profile)))  # (trailing bands left with no pixel)
+        # a band the nucleoli emptied, or cut down to a few pixels, has no usable density
+        usable = (chromatin_px > 0) & ((chromatin_px == band_px) | (chromatin_px >= C.RADIAL_MIN_CHROMATIN_PX))
+        profile = np.where(usable, profile, np.nan)
+        peak = np.nanmax(profile) if np.nanmax(profile) > 0 else 1.0
         for band, value in enumerate(profile):
             rows.append({"cell_id": cell_id, "condition": condition, "channel": channel, "band": band,
                          "radius_pct": band + 0.5,  # band b spans b..b+1 % of the core->rim distance
                          "density_per_um2": value / cell["bin_nm"] ** 2 * 1e6,
-                         "density_norm": value / peak})
+                         "density_norm": value / peak,
+                         "chromatin_px": int(chromatin_px[band]),
+                         "nucleolar_fraction": 1 - chromatin_px[band] / band_px[band] if band_px[band] else np.nan})
     return pd.DataFrame(rows)
 
 

@@ -53,8 +53,9 @@ inputs and code location, open [`pipeline_flow.html`](../pipeline_flow.html) in 
 real <cell>_me3.csv / <cell>_ac.csv
    │  preprocess.filter_axial ─► auto_mask_threshold ─► binarize_nucleus ─► create_radial_contours
    │                                                       mask_origin (x_min, y_min)
+   │                                                       detect_nucleoli (empty space inside the mask)
    ▼
-masked me3 / ac ──► simulate.generate_nucleus  (uses measure.*: radial profile, RDF/ADF, g(r))
+masked me3 / ac ──► simulate.generate_nucleus  (uses measure.*: radial profile, RDF/ADF, g(r); nucleoli left empty)
    │                     │  simulated nucleus with ground-truth cluster_label
    │                     ▼
    │               preprocess.sample_lower_densities ─► calibrate.optimize_dbscan_size_matching
@@ -84,12 +85,13 @@ thresh = hmt.preprocess.auto_mask_threshold(me3, ac)
 mask, me3_m, ac_m = hmt.preprocess.binarize_nucleus(me3, ac, thresh)
 x_min, y_min = hmt.preprocess.mask_origin(me3, ac)          # PRE-mask inputs!
 _, bands = hmt.preprocess.create_radial_contours(mask, num_bands=100)
-area_nm2 = mask.sum() * 50.0 ** 2
+nucleoli = hmt.preprocess.detect_nucleoli(me3_m, ac_m, mask, x_min, y_min)
+area_nm2 = (mask & ~nucleoli).sum() * 50.0 ** 2               # chromatin area: density denominator
 
 # 2. calibrate DBSCAN on a simulated copy of this cell (slow; drivers/02 crops first)
 np.random.seed(0)                                             # see "Randomness" below
 _, sim, info = hmt.simulate.generate_nucleus(me3_m, bands, x_min, y_min, domain_scale=200.0,
-                                             rng=np.random.default_rng(0))
+                                             nucleoli=nucleoli, rng=np.random.default_rng(0))
 fractions = [sim] + [sim.sample(frac=f, random_state=i) for i, f in enumerate(np.linspace(0.9, 0.1, 9))]
 cal = hmt.calibrate.optimize_dbscan_size_matching(fractions, area_nm2, min_samples_range=range(5, 75, 5),
                                                   use_z=True)
@@ -114,8 +116,16 @@ domains = hmt.cluster.calculate_nanodomain_characteristics(clustered)
   If you use the masked outputs' minimum instead, points are shifted into the wrong bands.
   Mask arrays are indexed `[x_bin, y_bin]`, so transpose before `imshow`.
 - **Contour bands.** `0` = innermost core … `num_bands - 1` = outer periphery, `-1` = outside.
+- **Nucleoli.** `binarize_nucleus` fills holes, so nucleoli are inside the mask and the bands
+  follow the nuclear envelope. `detect_nucleoli` finds them (regions enclosed by the nucleus
+  where both marks together fall below 0.2 × the median density); pass them as `nucleoli=` to
+  `generate_nucleus` / `generate_nucleus_two_scale` to leave them empty in the simulation, and use
+  `exclude_nucleoli(bands, nucleoli)` (or `mask & ~nucleoli`) wherever a function should see
+  chromatin only. The drivers do this in every step (`EXCLUDE_NUCLEOLI`), including the radial
+  profiles of `drivers/04` (per chromatin pixel).
 - **Density** is localizations per nm² of *mask* area (not bounding box), the same in
-  calibration and in clustering.
+  calibration and in clustering. With nucleoli excluded (the drivers' default) that area is the
+  chromatin area, mask minus nucleoli, in both.
 - **Domain size.** `geometric_diameter_2D` is 2 × the 75th percentile of the xy distance from
   points to the centroid. The calibration target (`measure.calculate_geometric_gt_target`), the
   calibration cost (`calibrate.domain_size_cost`) and the reported nanodomain size all use this
@@ -144,6 +154,8 @@ Every function has a docstring with `Args:` / `Returns:` sections; use `help(...
 | `auto_mask_threshold` | Density-adaptive mask threshold: 0.5 × Otsu of the smoothed density map |
 | `binarize_nucleus` | Threshold the combined, smoothed density into a filled nucleus mask; return the masked points |
 | `create_radial_contours` | Split the mask into concentric distance bands |
+| `detect_nucleoli` | Nucleoli: enclosed regions inside the filled mask that are empty of both marks |
+| `exclude_nucleoli` | Contour bands with nucleolar pixels set to -1 (outside), radial bands otherwise unchanged |
 | `assign_contour_bands` | Add each localization's contour band as a column |
 | `sample_lower_densities` | Thin both marks to a ladder of labelling densities |
 

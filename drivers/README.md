@@ -17,10 +17,19 @@ cell_id containing `act` is ActD and everything else is NT.
 ## Steps
 | Step | Script | What it does | Manuscript |
 |---|---|---|---|
-| 01 | `01_preprocess.py` | axial filter, nucleus mask (auto threshold), 100 radial contours | Methods; Fig. 3b |
-| 02 | `02_calibrate.py`  | inverse Monte Carlo: simulate a matching nucleus with known domains, subsample to 10 densities, fit DBSCAN eps(density) and min_samples(density) | Fig. 4 |
+| 01 | `01_preprocess.py` | axial filter, nucleus mask (auto threshold), 100 radial contours, nucleoli | Methods; Fig. 3b |
+| 02 | `02_calibrate.py`  | inverse Monte Carlo: simulate a matching nucleus with known domains (nucleoli left empty), subsample to 10 densities, fit DBSCAN eps(density) and min_samples(density) | Fig. 4 |
 | 03 | `03_cluster.py`    | density-corrected DBSCAN per cell and mark, then per-nanodomain size/count | Fig. 2d/e |
-| 04 | `04_spatial.py`    | radial density profiles, SNCR curves, SNCR exponential decay rate | Figs. 3c/f |
+| 04 | `04_spatial.py`    | radial density profiles (per chromatin pixel), SNCR curves, SNCR exponential decay rate | Figs. 3c/f |
+
+**Nucleoli.** The nucleus mask has its holes filled, so the radial bands follow the
+nuclear envelope. Step 01 then finds the nucleoli again as enclosed regions with
+almost no signal from either mark. With `EXCLUDE_NUCLEOLI = True` (the default) they
+are empty space, not nucleoplasm, in every step: the simulated nucleus leaves them
+empty; the calibration crop, step 03 and the nanodomains per 100 µm² in step 05 use
+localizations per chromatin area (mask minus nucleoli); and the radial profiles are
+per chromatin pixel (a core band the nucleoli cut below `RADIAL_MIN_CHROMATIN_PX`
+pixels is left blank). SNCR needs no change: it compares two counts in the same disk.
 | 05 | `05_compare.py`    | pool cells, NT vs ActD statistics, condition figures | Fig. 6, Fig. S3 |
 
 ```
@@ -45,6 +54,11 @@ DBSCAN runs) per mark per calibration.
 ## Check before trusting results
 - `cells/<id>/qc_mask.png`: the mask should cover the whole nucleus. Fix bad
   masks with `MASK_THRESH_OVERRIDES`.
+- `cells/<id>/qc_nucleoli.png`: the cyan outlines should sit on the empty
+  nucleoli, not on sparse chromatin (`NUCLEOLUS_REL_DENSITY`,
+  `NUCLEOLUS_MIN_AREA_UM2`). Step 02 leaves these regions empty in the
+  simulation (`EXCLUDE_NUCLEOLI`), and the calibration and step 03 then measure
+  density per chromatin area.
 - `calibration/<key>/<ch>_pair_correlation.png`: the simulated g(r) and L(r)
   should overlay the real ones.
 - `calibration/<key>/<ch>_size_vs_density.png`: corrected sizes should stay

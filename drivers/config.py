@@ -61,6 +61,14 @@ MASK_THRESH_OVERRIDES = {}  # {cell_id: number} for cells the default masks badl
 MASK_AREA_WARN_UM2 = (30.0, 600.0)  # warn if the mask area falls outside this range
 # Radial contour bands: 0 = core ... N_CONTOUR_BANDS - 1 = periphery.
 N_CONTOUR_BANDS = 100
+# Nucleoli (preprocess.detect_nucleoli). The mask has its holes filled so the bands follow the
+# nuclear envelope; nucleoli are then found again as regions enclosed by the nucleus where the
+# smoothed density of BOTH marks is below NUCLEOLUS_REL_DENSITY x the nucleus median, at least
+# NUCLEOLUS_MIN_AREA_UM2. Check cells/<id>/qc_nucleoli.png. At 0.2 the NT cells' nucleoli hold
+# 2-8% of the surrounding density; much above ~0.3, sparse ActD interior chromatin starts to qualify.
+NUCLEOLUS_REL_DENSITY = 0.2
+NUCLEOLUS_MIN_AREA_UM2 = 0.25
+NUCLEOLUS_WARN_FRAC = 0.25  # warn if nucleoli cover more than this fraction of the mask
 
 # --- 02 calibrate: inverse Monte Carlo DBSCAN calibration (Fig. 4) --------------
 # "per_condition": calibrate once per condition on its densest cell (Results text)
@@ -76,6 +84,15 @@ USE_Z = True  # cluster in 3D (XYZ); must be the same in calibration and cluster
 DOMAIN_SCALE_NM = {"me3": 200.0, "ac": 250.0}
 NOISE_FRACTION = {"me3": None, "ac": None}  # None = estimate from g(r)
 SEED_PLACEMENT = "thomas"  # "thomas" | "inhibition" | "poisson"
+# Treat the nucleoli (step 01) as empty space, not nucleoplasm, throughout:
+#   02  the source cell's nucleoli stay empty in the simulation (no domains, background or g(r)
+#       window inside them), the radial profile is per chromatin pixel, and the calibration crop's
+#       density is localizations per CHROMATIN area (mask minus nucleoli)
+#   03  a cell's density is per chromatin area too (it follows whatever its calibration used)
+#   04  radial profiles are per chromatin pixel (bands still follow the nuclear envelope)
+#   05  nanodomains per 100 um^2 are per chromatin area
+# False = the filled mask everywhere, as before (nucleoli counted as nucleoplasm).
+EXCLUDE_NUCLEOLI = True
 
 # The calibration runs on a square crop of the simulated nucleus (DBSCAN over a
 # whole nucleus x every eps/min_samples x every fraction is too slow). The crop
@@ -102,6 +119,9 @@ MIN_MIN_SAMPLES = 3
 EXTRAPOLATION_TOLERANCE = 0.05
 
 # --- 04 spatial: radial profiles + SNCR (Figs. 3, 6) ----------------------------
+# A radial band that nucleoli cut down to fewer chromatin pixels than this (50 nm px: 20 = 0.05 um^2)
+# is left blank: a handful of pixels gives no usable density. Bands without nucleoli are never blanked.
+RADIAL_MIN_CHROMATIN_PX = 20
 SNCR_RADII_NM = np.arange(10, 310, 10)
 # What counts as a neighbour when computing SNCR around a nanodomain:
 #   "nanodomains":   other nanodomain centroids (Fig. 3d/e illustration)

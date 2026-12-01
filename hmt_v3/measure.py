@@ -558,3 +558,152 @@ def measure_seed_spacing(df, eps=100.0, min_samples=8, use_z=False):
     nnd = d[:, 1]
 
     return centers, nnd, n_domains
+
+
+# --- Two-scale domain model (for simulate.generate_nucleus_two_scale) -------------
+
+def two_scale_g_model(r, a_domain, sigma_domain, a_meso, sigma_meso, offset):
+    """
+    Pair correlation of compact domains on top of a broader (mesoscale) density
+    modulation:
+
+        g(r) = 1 + a_domain * exp(-r^2 / (4 sigma_domain^2))
+                 + a_meso   * exp(-r^2 / (4 sigma_meso^2)) + offset
+
+    Each Gaussian term is what a population of Gaussian clusters with centre-to-
+    point width sigma (per axis, in xy) contributes: the pair statistic of a
+    Gaussian profile of width sigma is a Gaussian of width sqrt(2) sigma, hence
+    the 4 sigma^2. `offset` absorbs correlation on scales longer than the fit
+    range (the nucleus-wide radial density gradient).
+    """
+    r = np.asarray(r, dtype=float)
+    return (1.0 + a_domain * np.exp(-r ** 2 / (4.0 * sigma_domain ** 2))
+            + a_meso * np.exp(-r ** 2 / (4.0 * sigma_meso ** 2)) + offset)
+
+
+def fit_two_scale_g(pcf, r_min=0.0, r_max=None, sigma_split=None):
+    """
+    Fits two_scale_g_model to a measured pair correlation, separating the
+    short-range clustering (compact nanodomains) from the broader modulation
+    it sits on.
+
+    Why two scales: a single cluster scale forces every bit of excess g(r),
+    out to hundreds of nm, into "the domain". The domains then have to be
+    several hundred nm wide and numerous enough to tile the nucleus, which is
+    what makes generate_nucleus's ground truth overlap. Splitting the curve
+    leaves a compact component whose width is read from the data rather than
+    set by hand (no domain_scale).
+
+    The amplitudes have a direct meaning for a population holding a fraction
+    phi of the localizations in clusters of centre intensity kappa (per nm^2):
+        a = phi^2 / (4 pi sigma^2 kappa)
+    so the mean number of EXCESS neighbours a localization has from that
+    component is lambda * a * 4 pi sigma^2 (lambda = localization density) --
+    'excess_neighbours_domain' below. That number is fixed by the data; how it
+    is split into "few rich domains" or "many poor ones" (phi) is not, and is
+    the one modelling choice generate_nucleus_two_scale exposes.
+
+    Args:
+        pcf:         dict from measure_pair_correlation
+        r_min:       ignore radii below this (nm), e.g. to skip repeat
+                     localizations of one fluorophore
+        r_max:       fit up to this radius (default: all of pcf)
+        sigma_split: upper bound for sigma_domain and lower bound for
+                     sigma_meso in nm (default: a quarter of the fit range,
+                     at most 80 nm)
+
+    Returns:
+        dict with keys a_domain, sigma_domain, a_meso, sigma_meso, offset,
+        rms (fit residual), r, g_fit (model at the fitted radii),
+        excess_neighbours_domain, excess_neighbours_meso,
+        domain_diameter_nm (2 x 75th-percentile radius of the compact
+        component = 3.33 sigma_domain, the calibration's size statistic)
+    """
+    from scipy.optimize import curve_fit
+
+    dr = float(pcf["r"][1] - pcf["r"][0]) if len(pcf["r"]) > 1 else 0.0
+    r = pcf["r"] - dr / 2.0          # g is a finite difference of K: it belongs to the bin centre
+    g = pcf["g"]
+    r_max = float(r[-1]) if r_max is None else r_max
+    sel = (r >= r_min) & (r <= r_max) & np.isfinite(g)
+    if np.count_nonzero(sel) < 6:
+        raise ValueError("fit_two_scale_g needs at least 6 radii in the fit range")
+    split = min(80.0, (r_max - r_min) / 4.0) if sigma_split is None else float(sigma_split)
+
+    excess0 = max(float(g[sel][0] - g[sel][-1]), 1e-3)
+    p0 = (excess0 / 2, split / 2, excess0 / 2, min(2 * split, r_max / 2), max(float(g[sel][-1] - 1.0), 0.0))
+    bounds = ([0.0, 3.0, 0.0, split, -1.0], [np.inf, split, np.inf, r_max, np.inf])
+    p, _ = curve_fit(two_scale_g_model, r[sel], g[sel], p0=p0, bounds=bounds, maxfev=40000)
+    a1, s1, a2, s2, b = (float(v) for v in p)
+    fit = two_scale_g_model(r[sel], *p)
+    lam = pcf["lambda"]
+    return {
+        "a_domain": a1, "sigma_domain": s1, "a_meso": a2, "sigma_meso": s2, "offset": b,
+        "rms": float(np.sqrt(np.mean((fit - g[sel]) ** 2))), "r": r[sel], "g_fit": fit,
+        "excess_neighbours_domain": float(lam * a1 * 4 * np.pi * s1 ** 2),
+        "excess_neighbours_meso": float(lam * a2 * 4 * np.pi * s2 ** 2),
+        "domain_diameter_nm": float(2.0 * np.sqrt(2.0 * np.log(4.0)) * s1),
+    }
+
+
+def fit_axial_width(df, r_close, r_far=(300.0, 400.0), n_centres=10000, dz_step=20.0, rng=None):
+    """
+    Axial (z) width of the structures localizations cluster in, from pairs of
+    localizations that are close in xy.
+
+    extract_empirical_parameters' ADF histograms |dz| over ALL pairs within the
+    search radius, without removing the pairs that are merely near each other
+    by chance; sampled as a domain's z profile it spreads every domain over the
+    whole nuclear depth. Here the chance pairs are removed explicitly: |dz| of
+    pairs closer than r_close in xy is modelled as
+
+        (unrelated pairs, shaped like the |dz| of pairs r_far apart in xy)
+        + (pairs in the same structure, half-normal with sd sqrt(2) sigma_z)
+
+    and sigma_z is the value with the smallest residual. It includes the axial
+    localization error, which is what a clustering in 3D actually sees.
+
+    Args:
+        df:        DataFrame with [x [nm], y [nm], z [nm]]
+        r_close:   xy radius in nm defining "close" pairs (e.g. 2 sigma_domain)
+        r_far:     (inner, outer) xy radii in nm of the reference ring
+        n_centres: random localizations used as pair centres (keeps it fast)
+        dz_step:   |dz| bin width in nm
+        rng:       optional np.random.Generator
+
+    Returns:
+        dict with keys sigma_z (nm), same_structure_fraction (share of close
+        pairs attributed to a common structure), dz (bin centres),
+        h_close, h_far (normalised |dz| histograms), h_fit
+    """
+    from scipy.optimize import nnls
+
+    rng = np.random.default_rng() if rng is None else rng
+    xy = df[["x [nm]", "y [nm]"]].to_numpy()
+    z = df["z [nm]"].to_numpy(dtype=float)
+    centres = rng.choice(len(df), size=min(n_centres, len(df)), replace=False)
+    pairs = cKDTree(xy[centres]).sparse_distance_matrix(cKDTree(xy), r_far[1], output_type="coo_matrix")
+    i, j, d = centres[pairs.row], pairs.col, pairs.data
+    keep = i != j
+    i, j, d = i[keep], j[keep], d[keep]
+    dz = np.abs(z[i] - z[j])
+
+    edges = np.arange(0.0, np.ptp(z) + dz_step, dz_step)
+    mid = (edges[:-1] + edges[1:]) / 2.0
+    h_close = np.histogram(dz[d <= r_close], bins=edges)[0].astype(float)
+    h_far = np.histogram(dz[(d > r_far[0]) & (d <= r_far[1])], bins=edges)[0].astype(float)
+    if h_close.sum() == 0 or h_far.sum() == 0:
+        raise ValueError("fit_axial_width found no pairs; check r_close / r_far")
+    h_close /= h_close.sum()
+    h_far /= h_far.sum()
+
+    best = None
+    for sigma_z in np.arange(10.0, 0.5 * np.ptp(z), 2.5):
+        same = np.exp(-mid ** 2 / (4.0 * sigma_z ** 2))
+        same /= same.sum()
+        coef, resid = nnls(np.column_stack([h_far, same]), h_close)
+        if best is None or resid < best[0]:
+            best = (resid, sigma_z, coef, same)
+    _, sigma_z, coef, same = best
+    return {"sigma_z": float(sigma_z), "same_structure_fraction": float(coef[1] / max(coef.sum(), 1e-12)),
+            "dz": mid, "h_close": h_close, "h_far": h_far, "h_fit": coef[0] * h_far + coef[1] * same}

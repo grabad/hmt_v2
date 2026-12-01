@@ -22,7 +22,8 @@ import importlib
 import numpy as np
 
 import config as C
-from common import calibration_dir, calibration_key, capture_figures, hmt, load_cell, load_json, load_manifest, log
+from common import (calibration_dir, calibration_key, capture_figures, cell_density_per_um2, hmt, load_cell, load_json,
+                    load_manifest, log)
 
 calibrate_step = importlib.import_module("02_calibrate")  # reuse its crop choice
 
@@ -36,8 +37,8 @@ def densest_cell(manifest, condition):
     rows = manifest[manifest["condition"] == condition]
     if rows.empty:
         raise ValueError(f"no cells with condition {condition!r} in the manifest")
-    density = [sum(load_json(f"{C.OUTPUT_DIR}/cells/{cell_id}/preprocess.json")[f"{ch}_density_per_um2"]
-                   for ch in C.CHANNELS) for cell_id in rows["cell_id"]]
+    density = [cell_density_per_um2(load_json(f"{C.OUTPUT_DIR}/cells/{cell_id}/preprocess.json"))
+               for cell_id in rows["cell_id"]]
     return rows["cell_id"].iloc[int(np.argmax(density))]
 
 
@@ -65,14 +66,16 @@ def main():
         if cal_path.exists():
             bounds = tuple(load_json(cal_path)["crop_bounds_nm"])
         else:
-            bounds, _ = calibrate_step.choose_crop(cell[ch], cell["binary_mask"], cell["x_min"], cell["y_min"],
+            crop_mask = cell["binary_mask"] & ~cell["nucleoli"] if C.EXCLUDE_NUCLEOLI else cell["binary_mask"]
+            bounds, _ = calibrate_step.choose_crop(cell[ch], crop_mask, cell["x_min"], cell["y_min"],
                                                    cell["bin_nm"], C.CROP_SIZE_NM, C.CROP_MIN_INSIDE)
         log(f"  [{ch}] crop {bounds[1] - bounds[0]:.0f} nm square")
         with capture_figures(out / f"{ch}_domain_scale_sweep"):
             table = hmt.calibrate.sweep_domain_scale(
                 cell[ch], cell["contour_bands"], cell["x_min"], cell["y_min"], args.scales, bounds,
                 noise_fraction=C.NOISE_FRACTION[ch], min_samples_range=SWEEP_MIN_SAMPLES, use_z=C.USE_Z,
-                generate_kwargs={"px_size": cell["bin_nm"], "seed_placement": C.SEED_PLACEMENT},
+                generate_kwargs={"px_size": cell["bin_nm"], "seed_placement": C.SEED_PLACEMENT,
+                                 "nucleoli": cell["nucleoli"] if C.EXCLUDE_NUCLEOLI else None},
                 rng_seed=C.RANDOM_SEED + j, show_plot=True, verbose=True)
         table.to_csv(out / f"{ch}_domain_scale_sweep.csv", index=False)
 

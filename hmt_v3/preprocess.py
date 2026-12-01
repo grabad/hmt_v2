@@ -13,12 +13,16 @@ Mask / contour grid convention (shared with measure, simulate and calibrate):
     * Arrays are indexed [x_bin, y_bin] (transpose before imshow).
     * create_radial_contours numbers bands 0 = innermost core ...
       num_bands - 1 = outer periphery, and -1 = outside the nucleus.
+    * binarize_nucleus fills holes, so nucleoli are inside the mask and the bands
+      follow the nuclear envelope. detect_nucleoli finds them again, and
+      exclude_nucleoli gives the band map with them set to -1, for anything that
+      should only see chromatin (the simulation, the pair-correlation window).
 """
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from scipy.ndimage import binary_fill_holes, distance_transform_edt, gaussian_filter, label
+from scipy.ndimage import binary_dilation, binary_fill_holes, distance_transform_edt, gaussian_filter, label
 
 
 # --- Localization filters ------------------------------------------------------
@@ -302,6 +306,109 @@ def create_radial_contours(binary_mask, num_bands=100, show_plots=False):
         plt.show()
         
     return distance_map, contour_bands
+
+
+def detect_nucleoli(me3_df, ac_df, binary_mask, x_min, y_min, bin_size=50, sigma=4.0, rel_density=0.2,
+                    min_area_um2=0.25, show_plots=False):
+    """
+    Finds the nucleoli of a nucleus: regions inside the mask that are empty of
+    both marks.
+
+    binarize_nucleus fills holes so that the radial contours follow the nuclear
+    envelope, which leaves nucleoli inside the mask. Anything that samples
+    positions from the mask (simulated seeds and background, the pair-correlation
+    window) then treats them as nucleoplasm. This returns them so they can be
+    taken back out with exclude_nucleoli.
+
+    Both marks are pooled and histogrammed on the mask grid and smoothed by
+    `sigma` pixels, as in binarize_nucleus. A pixel is empty if its smoothed
+    density is below rel_density x the median smoothed density inside the mask.
+    A connected empty region is a nucleolus if it is at least min_area_um2 and
+    enclosed by the nucleus; an empty region touching the outside of the mask is
+    a notch in the outline, not a nucleolus.
+
+    The cut is relative to the nucleus's own density, not binarize_nucleus's
+    thresh. In cells with a very dense peripheral rim (e.g. ActD) the mask
+    threshold sits at over half the median density, and the holes below it are a
+    network of sparser chromatin, not empty space.
+
+    Pooling both marks matters: a region empty of one mark but not the other
+    (e.g. euchromatin without H3K27me3) is chromatin, not a nucleolus.
+
+    Args:
+        me3_df, ac_df: per-mark DataFrames with "x [nm]", "y [nm]" (the masked
+                       outputs of binarize_nucleus, or the pre-mask inputs: only
+                       the interior of the mask is used)
+        binary_mask:   2D bool nucleus mask from binarize_nucleus, indexed [x_bin, y_bin]
+        x_min, y_min:  mask grid origin in nm (mask_origin of the pre-mask inputs)
+        bin_size:      pixel size in nm (must match binary_mask)
+        sigma:         Gaussian smoothing width in pixels
+        rel_density:   empty = smoothed density below this fraction of the nucleus median
+        min_area_um2:  smallest region kept as a nucleolus
+        show_plots:    if True, show the density map with the nucleus and nucleoli outlined
+
+    Returns:
+        nucleoli: 2D bool array, same shape and indexing as binary_mask (True = nucleolus)
+    """
+    mask = np.asarray(binary_mask, dtype=bool)
+    comb_df = pd.concat([me3_df[["x [nm]", "y [nm]"]], ac_df[["x [nm]", "y [nm]"]]])
+    x_edges = x_min + np.arange(mask.shape[0] + 1) * bin_size
+    y_edges = y_min + np.arange(mask.shape[1] + 1) * bin_size
+    density_map, _, _ = np.histogram2d(comb_df["x [nm]"], comb_df["y [nm]"], bins=(x_edges, y_edges))
+    smoothed = gaussian_filter(density_map, sigma=sigma)
+
+    nucleoli = np.zeros_like(mask)
+    if mask.any():
+        empty = mask & (smoothed < rel_density * np.median(smoothed[mask]))
+        labeled, n = label(empty)
+        open_to_outside = np.unique(labeled[binary_dilation(~mask) & empty])
+        area_um2 = np.bincount(labeled.ravel(), minlength=n + 1) * (bin_size / 1e3) ** 2
+        keep = [k for k in range(1, n + 1) if area_um2[k] >= min_area_um2 and k not in open_to_outside]
+        nucleoli = np.isin(labeled, keep)
+
+    if show_plots:
+        n_found = label(nucleoli)[1]
+        area = nucleoli.sum() * (bin_size / 1e3) ** 2
+        extent = [x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]]
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.imshow(smoothed.T, origin="lower", extent=extent, cmap="magma",
+                  vmax=np.percentile(smoothed[mask], 99) if mask.any() else None)
+        xc = (x_edges[:-1] + x_edges[1:]) / 2
+        yc = (y_edges[:-1] + y_edges[1:]) / 2
+        ax.contour(xc, yc, mask.T.astype(float), levels=[0.5], colors="white", linewidths=0.8)
+        if nucleoli.any():
+            ax.contour(xc, yc, nucleoli.T.astype(float), levels=[0.5], colors="cyan", linewidths=1.0)
+        ax.set_title(f"Nucleoli (cyan): {n_found}, {area:.1f} um^2 = "
+                     f"{100 * nucleoli.sum() / max(mask.sum(), 1):.1f}% of the nucleus")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_aspect("equal", adjustable="box")
+        plt.tight_layout()
+        plt.show()
+
+    return nucleoli
+
+
+def exclude_nucleoli(contour_bands, nucleoli):
+    """
+    Returns contour_bands with nucleolar pixels set to -1 (outside), so code that
+    samples or measures over contour_bands >= 0 sees only chromatin. Every other
+    pixel keeps its band, so radial position is still measured from the nuclear
+    envelope, not from the nucleolar edge.
+
+    Args:
+        contour_bands: 2D int array from create_radial_contours
+        nucleoli:      2D bool array from detect_nucleoli (same shape), or None
+
+    Returns:
+        2D int array (a new array; contour_bands itself is returned when nucleoli is None)
+    """
+    if nucleoli is None:
+        return contour_bands
+    nucleoli = np.asarray(nucleoli, dtype=bool)
+    if nucleoli.shape != contour_bands.shape:
+        raise ValueError(f"nucleoli shape {nucleoli.shape} does not match contour_bands {contour_bands.shape}")
+    return np.where(nucleoli, -1, contour_bands)
 
 
 def assign_contour_bands(df, contour_bands, bin_size=50, x_min=None, y_min=None):
