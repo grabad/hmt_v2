@@ -208,6 +208,54 @@ def estimate_noise_fraction(df, contour_bands, x_min, y_min, rdf=None, sdis=200,
     return float(np.mean(n_neighbors < count_threshold))
 
 
+def local_density_sample(df, binary_mask, x_min, y_min, radius, px_size=50.0, n_centres=20000, rng=None):
+    """
+    Relative local density around a random sample of localizations: the number
+    of other localizations within `radius` (2D) of each, divided by the number
+    expected if the same localizations were spread uniformly over the mask
+    (lambda * pi * radius^2). 1 = average density, 0 = an isolated point.
+
+    This is the statistic simulate.generate_nucleus matches to set the noise
+    fraction. The pair correlation only fixes the MEAN of this distribution (the
+    mean excess is lambda * integral of (g - 1)), so it cannot tell "every
+    localization in a modest domain" from "half of them in rich domains on a
+    flat background". The SHAPE of the distribution can: background points sit
+    near the low end, domain points in a tail whose length grows with the
+    localizations per domain.
+
+    Points outside the mask are left out (as centres and as neighbours), as in
+    measure_pair_correlation. Points near the mask edge or a nucleolus see
+    fewer neighbours; that is not corrected, so only compare samples taken in
+    the same mask.
+
+    Args:
+        df:           DataFrame with [x [nm], y [nm]] from a single channel
+        binary_mask:  2D bool mask indexed [x_bin, y_bin] (True = inside)
+        x_min, y_min: mask origin in nm
+        radius:       neighbourhood radius in nm
+        px_size:      mask pixel size in nm
+        n_centres:    number of localizations sampled as centres
+        rng:          optional np.random.Generator
+
+    Returns:
+        1D float array (up to n_centres long) of relative local densities
+    """
+    rng = np.random.default_rng() if rng is None else rng
+    mask = np.asarray(binary_mask) > 0
+    xy = df[["x [nm]", "y [nm]"]].to_numpy(dtype=float)
+    xi = np.floor((xy[:, 0] - x_min) / px_size).astype(int)
+    yi = np.floor((xy[:, 1] - y_min) / px_size).astype(int)
+    ok = (xi >= 0) & (xi < mask.shape[0]) & (yi >= 0) & (yi < mask.shape[1])
+    ok[ok] = mask[xi[ok], yi[ok]]
+    xy = xy[ok]
+    if len(xy) < 2:
+        return np.zeros(0)
+    expected = len(xy) / (float(mask.sum()) * px_size ** 2) * np.pi * radius ** 2
+    centres = xy[rng.choice(len(xy), size=min(n_centres, len(xy)), replace=False)]
+    counts = np.asarray(cKDTree(xy).query_ball_point(centres, radius, return_length=True), dtype=float) - 1
+    return counts / expected
+
+
 # --- Pair correlation / Ripley's K (density-independent) -------------------------
 
 def measure_pair_correlation(df, binary_mask, x_min, y_min, r_max=1000.0, dr=20.0,

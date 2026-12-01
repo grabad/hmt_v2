@@ -239,11 +239,7 @@ def run_pipeline(monomers_df, config, output_dir, source_path=None, input_meta=N
         fluor["x [nm]"].to_numpy(), fluor["y [nm]"].to_numpy(),
         config.camera.pixel_size_nm, config.frame_margin_nm,
     )
-    for name in ("monomers", "primaries", "secondaries", "fluorophores"):
-        shifted = tables[name].copy()
-        shifted["x [nm]"] += x_offset_nm
-        shifted["y [nm]"] += y_offset_nm
-        tables[name] = shifted
+    tables = _shift_tables(tables, x_offset_nm, y_offset_nm)
 
     camera_config = replace(config.camera, frame_shape=frame_shape)
 
@@ -275,16 +271,25 @@ def run_pipeline(monomers_df, config, output_dir, source_path=None, input_meta=N
 
 
 _SHIFTED_TABLES = ("monomers", "primaries", "secondaries", "fluorophores")
+# Every column that holds an x or y coordinate in the shared frame. primaries carries a
+# denormalized copy of its epitope's position; leaving that behind when the rest moved put
+# each primary hundreds of nm (the frame offset) from the monomer it is bound to in the saved tables.
+_X_COLUMNS = ("x [nm]", "epitope_x [nm]")
+_Y_COLUMNS = ("y [nm]", "epitope_y [nm]")
 
 
 def _shift_tables(tables, x_offset_nm, y_offset_nm):
-    """Copies of the coordinate-bearing tables with (x_offset_nm, y_offset_nm) added -- see render.fit_frame_to_points."""
+    """Copies of the coordinate-bearing tables with (x_offset_nm, y_offset_nm) added to every x / y column -- see render.fit_frame_to_points."""
     out = dict(tables)
     for name in _SHIFTED_TABLES:
         if name in out:
             shifted = out[name].copy()
-            shifted["x [nm]"] += x_offset_nm
-            shifted["y [nm]"] += y_offset_nm
+            for col in _X_COLUMNS:
+                if col in shifted.columns:
+                    shifted[col] += x_offset_nm
+            for col in _Y_COLUMNS:
+                if col in shifted.columns:
+                    shifted[col] += y_offset_nm
             out[name] = shifted
     return out
 

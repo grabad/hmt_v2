@@ -36,7 +36,7 @@ import pandas as pd
 from .measure import (calculate_geometric_gt_target, estimate_n_domains_from_g, estimate_noise_fraction,
                       estimate_noise_fraction_from_pcf, extract_empirical_parameters, extract_n_locs_from_rdf,
                       extract_radial_density_profile, fit_axial_width, fit_thomas_parameters, fit_two_scale_g,
-                      measure_pair_correlation)
+                      local_density_sample, measure_pair_correlation)
 from .preprocess import exclude_nucleoli
 
 _default_bins = np.arange(100)
@@ -317,8 +317,8 @@ def place_seeds_thomas(contour_bands, band_density_profile, z_by_band, global_z,
 
     Parents are placed with the radial weighting (place_seeds_matched); each parent
     scatters offspring domain centres with a Gaussian(sigma) displacement in xy.
-    Offspring falling outside the nucleus mask are discarded, so the returned count
-    can be slightly below n_seeds. z is bootstrapped per offspring from that
+    Offspring falling outside the nucleus mask are redrawn around the same parent
+    (and dropped only if 20 redraws all miss). z is bootstrapped per offspring from that
     offspring's own contour_band (z_by_band, from build_z_band_pools) — not
     inherited from the parent, since the Gaussian xy jitter can move an offspring
     into a different band than its parent.
@@ -360,11 +360,22 @@ def place_seeds_thomas(contour_bands, band_density_profile, z_by_band, global_z,
     centers = np.repeat(parents[:, :2], counts, axis=0)
     xy = centers + rng.normal(0.0, sigma, size=(total, 2))
 
-    xi = ((xy[:, 0] - x_min) / px_size).astype(int)
-    yi = ((xy[:, 1] - y_min) / px_size).astype(int)
-    within = (xi >= 0) & (xi < mask.shape[0]) & (yi >= 0) & (yi < mask.shape[1])
-    inside = np.zeros(total, dtype=bool)
-    inside[within] = mask[xi[within], yi[within]]
+    def on_mask(pts):
+        xi = np.floor((pts[:, 0] - x_min) / px_size).astype(int)
+        yi = np.floor((pts[:, 1] - y_min) / px_size).astype(int)
+        ok = (xi >= 0) & (xi < mask.shape[0]) & (yi >= 0) & (yi < mask.shape[1])
+        ok[ok] = mask[xi[ok], yi[ok]]
+        return ok, xi, yi
+
+    # Offspring that land outside the mask are redrawn around the same parent. Dropping them (as earlier
+    # versions did) loses 10% or more of the seeds once sigma approaches the size of the nucleus.
+    inside, xi, yi = on_mask(xy)
+    for _ in range(20):
+        todo = np.flatnonzero(~inside)
+        if len(todo) == 0:
+            break
+        xy[todo] = centers[todo] + rng.normal(0.0, sigma, size=(len(todo), 2))
+        inside, xi, yi = on_mask(xy)
     xy = xy[inside]
     if len(xy) == 0:
         return np.empty((0, 3), dtype=float)
@@ -386,7 +397,7 @@ def _in_mask(x, y, mask, x_min, y_min, px_size):
 
 
 def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step=10, start_label=0,
-                      mask=None, x_min=0.0, y_min=0.0, px_size=50.0, max_rounds=10):
+                      mask=None, x_min=0.0, y_min=0.0, px_size=50.0, max_rounds=10, radial_scale=1.0):
     """
     Spawns localizations around each seed using Poisson-sampled counts.
 
@@ -416,6 +427,15 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
         x_min, y_min:mask origin in nm (preprocess.mask_origin)
         px_size:     mask pixel size in nm
         max_rounds:  redraw attempts for localizations outside the mask
+        radial_scale:multiplies every sampled lateral distance. The RDF is a
+                     PAIR statistic: the distance between two localizations of
+                     one domain, which is sqrt(2) wider than the distance of a
+                     localization from the domain centre (exactly so for a
+                     Gaussian profile). 1 / sqrt(2) turns the sampled pair
+                     distance into a centre distance, so the domains that come
+                     out have the measured RDF; 1 (default) samples the RDF as
+                     if it were the centre profile, which makes domains
+                     sqrt(2) too wide.
 
     Returns:
         pd.DataFrame with columns [x [nm], y [nm], z [nm], cluster_label]
@@ -437,7 +457,7 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
     def draw(seed, count):
         r_bins   = np.random.choice(len(rdf), size=count, p=rdf_prob)
         z_bins   = np.random.choice(len(adf), size=count, p=adf_prob)
-        r        = (r_bins + np.random.rand(count)) * step
+        r        = (r_bins + np.random.rand(count)) * step * radial_scale
         z_offset = (z_bins + np.random.rand(count)) * step
         theta    = np.random.rand(count) * 2 * np.pi
         z_sign   = np.random.choice([-1, 1], size=count)
@@ -470,6 +490,93 @@ def spawn_nanodomains(seeds, rdf=_default_rdf, adf=_default_adf, n_locs=50, step
 
     data = np.vstack(all_coords)
     return pd.DataFrame(data, columns=["x [nm]", "y [nm]", "z [nm]", "cluster_label"])
+
+
+def _scatter_from_rdf(centres_xy, rdf, step, radial_scale, mask=None, x_min=0.0, y_min=0.0, px_size=50.0,
+                      max_rounds=10):
+    """
+    One point around each row of centres_xy, at a lateral distance drawn from `rdf`
+    (per-ring density, weighted by ring area) x radial_scale and a uniform angle.
+    With a mask, points outside it are redrawn (max_rounds), then dropped.
+
+    Returns:
+        (xy, keep): the points that were kept, and the bool index of their centres
+    """
+    n = len(centres_xy)
+    ring = np.pi * step ** 2 * (2 * np.arange(len(rdf)) + 1)
+    prob = rdf * ring
+    prob = prob / prob.sum()
+
+    def draw(k):
+        r = (np.random.choice(len(rdf), size=k, p=prob) + np.random.rand(k)) * step * radial_scale
+        theta = np.random.rand(k) * 2 * np.pi
+        return np.column_stack([r * np.cos(theta), r * np.sin(theta)])
+
+    xy = centres_xy + draw(n)
+    keep = np.ones(n, dtype=bool)
+    if mask is not None and n:
+        todo = np.flatnonzero(~_in_mask(xy[:, 0], xy[:, 1], mask, x_min, y_min, px_size))
+        for _ in range(max_rounds):
+            if len(todo) == 0:
+                break
+            xy[todo] = centres_xy[todo] + draw(len(todo))
+            todo = todo[~_in_mask(xy[todo, 0], xy[todo, 1], mask, x_min, y_min, px_size)]
+        keep[todo] = False
+    return xy[keep], keep
+
+
+def spawn_nanodomains_bursts(seeds, rdf_domain, rdf_burst, adf, n_locs, burst_size, step=10, start_label=0,
+                             mask=None, x_min=0.0, y_min=0.0, px_size=50.0, radial_scale=1.0 / np.sqrt(2.0)):
+    """
+    Nanodomains whose localizations come in bursts: each seed (nanodomain centre)
+    gets Poisson(n_locs / burst_size) burst centres, placed around it from
+    rdf_domain; each burst gets Poisson(burst_size) localizations, placed around
+    the burst centre from rdf_burst. A burst is one labelled target detected
+    several times (repeated blinking, several fluorophores per antibody).
+
+    The mean localizations per nanodomain is n_locs. A localization has on average
+    burst_size others in its own burst and n_locs others in the rest of its
+    nanodomain, which is how generate_nucleus derives both numbers from the RDF.
+
+    z: each localization's axial offset from its nanodomain centre is drawn from
+    the ADF, independently, as in spawn_nanodomains (bursts are lateral only).
+    Draws from the global np.random state.
+
+    Args:
+        seeds:        (N, 3) nanodomain centres [x, y, z] in nm
+        rdf_domain:   per-ring density of the nanodomain-scale part of the RDF
+        rdf_burst:    per-ring density of the burst-scale part of the RDF
+        adf:          1D histogram of |z-offset| counts
+        n_locs:       mean localizations per nanodomain
+        burst_size:   mean localizations per burst
+        step:         RDF / ADF bin width in nm
+        start_label:  cluster_label of the first seed
+        mask, x_min, y_min, px_size: optional allowed region (see spawn_nanodomains)
+        radial_scale: pair distance -> centre distance (see spawn_nanodomains);
+                      applied at both levels
+
+    Returns:
+        pd.DataFrame [x [nm], y [nm], z [nm], cluster_label]; cluster_label is the
+        NANODOMAIN (seed) a localization belongs to, not its burst
+    """
+    seeds = np.asarray(seeds, dtype=float)
+    adf = np.asarray(adf, dtype=float)
+    region = dict(mask=mask, x_min=x_min, y_min=y_min, px_size=px_size)
+
+    n_bursts = np.random.poisson(n_locs / burst_size, size=len(seeds))
+    burst_dom = np.repeat(np.arange(len(seeds)), n_bursts)
+    burst_xy, keep = _scatter_from_rdf(seeds[burst_dom, :2], rdf_domain, step, radial_scale, **region)
+    burst_dom = burst_dom[keep]
+
+    n_pts = np.random.poisson(burst_size, size=len(burst_xy))
+    pt_burst = np.repeat(np.arange(len(burst_xy)), n_pts)
+    xy, keep = _scatter_from_rdf(burst_xy[pt_burst], rdf_burst, step, radial_scale, **region)
+    dom = burst_dom[pt_burst[keep]]
+
+    z_bins = np.random.choice(len(adf), size=len(xy), p=adf / adf.sum())
+    z = seeds[dom, 2] + np.random.choice([-1, 1], size=len(xy)) * (z_bins + np.random.rand(len(xy))) * step
+    return pd.DataFrame(np.column_stack([xy, z, dom + start_label]),
+                        columns=["x [nm]", "y [nm]", "z [nm]", "cluster_label"])
 
 
 def add_noise_locs(n_noise, contour_bands, real_z_coords, x_min, y_min, px_size=50.0,
@@ -566,7 +673,8 @@ def add_sim_noise(sim_df, noise_fraction=0.1):
 def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                      step=10, px_size=50.0, match_spacing=True, noise_mode="support",
                      noise_fraction=None, domain_scale=None, seed_placement="thomas",
-                     nucleoli=None, rng=None, verbose=True):
+                     nucleoli=None, rng=None, verbose=True, noise_method="local_density",
+                     noise_grid=None, noise_count_radius=None, noise_replicates=3, radial_scale=None):
     """
     Reconstructs a simulated single-channel nucleus that matches a real cell in
     three respects, using only density-independent measurements:
@@ -580,11 +688,68 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     Domains are built first; uniform background noise is generated separately so
     the two components can be inspected on their own.
 
-    Localizations per domain (n_locs) come from the within-domain RDF integral
-    (extract_n_locs_from_rdf) and the domain count is (1 - f_noise) * len(df) /
-    n_locs, so the domain-only total is (1 - f_noise) of the real count and noise
-    adds the remaining f_noise; both counts scale with labelling density, so the
-    domain count does not (no DBSCAN involved). estimate_n_domains_from_g, a
+    Three levels (domain_scale=None). g(r) of both marks decays over two scales
+    on top of a slowly varying remainder, and the measured RDF holds all of it:
+      * burst scale (tens of nm, a few excess neighbours, the same in both
+        marks): one labelled target detected several times (repeated blinking,
+        several fluorophores per antibody). Not a nanodomain.
+      * nanodomain scale (about 100 nm): localizations of the same nanodomain.
+      * beyond: how nanodomains are arranged in the nucleus.
+    Earlier versions treated everything inside a hand-set domain_scale as "the
+    domain" and then also placed the domains as a cluster process fitted to the
+    tail, which counted the nanodomain-scale clustering twice and left the
+    simulation MORE clustered than the real nucleus even without background.
+    Here the RDF is split first: g(r) is fitted with two Gaussian components
+    (measure.fit_two_scale_g) and each RDF bin is divided between them in
+    proportion to the fitted excess at that radius. The two parts are still the
+    measured curve, not the fit. The nanodomain part gives the nanodomain's
+    lateral profile and the burst part the burst's (both sampled / sqrt(2): pair
+    distance to centre distance, see spawn_nanodomains radial_scale); the ADF
+    gives the axial profile. The domain scale is the radius holding 95% of a
+    nanodomain's localizations. Nanodomain centres follow the radial profile
+    and, with seed_placement="thomas", a Thomas process fitted to what g(r)
+    still has beyond the nanodomain scale (measured out to 1.5 um).
+
+    Background localizations are bursts too (a lone labelled histone is detected
+    as often as one in a nanodomain), placed uniformly.
+
+    Domain and background accounting. The integral of the nanodomain part of
+    the RDF is the mean number of EXCESS neighbours a localization has at the
+    nanodomain scale, E. If a fraction phi = 1 - f_noise of the localizations
+    are in nanodomains of mu localizations each, a nanodomain point has mu such
+    neighbours and a background point none, so E = phi * mu. Hence
+        localizations per nanodomain  mu        = E / phi
+        nanodomain count              n_domains = phi * len(df) / mu = phi^2 * len(df) / E
+    which keeps the simulated g(r) at the real amplitude whatever f_noise is.
+    (Earlier versions used mu = E for every f_noise, which made the simulated
+    clustering too weak by the factor phi whenever there was background.) The
+    integral of the burst part is the mean burst size, the same for nanodomain
+    and background localizations. E, the burst size and len(df) all scale with
+    labelling density, so the nanodomain count does not.
+
+    Noise fraction. g(r) fixes E = phi * mu but not phi: few rich domains on a
+    lot of background and many poor domains with none give the same curve. With
+    noise_method="local_density" (default) f_noise is therefore chosen by
+    simulation: for each candidate the nucleus is built as above (so g(r) is
+    matched every time) and the distribution of local density around its
+    localizations (measure.local_density_sample) is compared with the real
+    one (Wasserstein distance). Two simulations of the same candidate differ by
+    about as much as neighbouring candidates do, so each candidate is simulated
+    noise_replicates times and the candidate with the smallest MEAN distance
+    wins. info["noise_fit"]["plausible_range"] is the span of candidates whose
+    mean distance is within two standard errors of the best: read f_noise as
+    "somewhere in that range", not as a point value. The resolution is coarse:
+    re-estimating simulations of the thaw009 H3K27ac nucleus built with a noise
+    fraction of 0, 0.2 and 0.5 returned 0 (plausible 0-0.3), 0.1 and 0.3
+    (0.2-0.5), so expect +-0.2 and an underestimate when the background is
+    large. A wide range that includes 0 (H3K27ac: 0, plausible 0-0.4) means the
+    data do not say whether there is background; pass noise_fraction to choose a
+    value inside the range, and report it as a choice.
+    The estimate is model-dependent: "background" means
+    localizations whose surroundings look like the simulation's uniform
+    component, and real domains of very unequal richness also read as background.
+
+    estimate_n_domains_from_g, a
     Poisson-cluster fit to g(r), supplies the domain scale (unless domain_scale
     is given) and an independent count cross-check (info["n_domains_g_estimate"]).
     Domain centres are arranged according to seed_placement (default: a Thomas
@@ -614,14 +779,14 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                           noise follows the mark's spatial distribution.
                        "uniform": uniform over the whole mask (original behaviour;
                           fills the empty centre).
-        noise_fraction:explicit noise fraction in [0, 1]. If None (default), it is
-                       estimated from g(r) via estimate_noise_fraction_from_pcf
-                       (density-independent). Set it to override when you want to
-                       dial the background up or down.
-        domain_scale:  explicit domain scale in nm (the within-domain cutoff radius;
-                       ~half the domain diameter). If None (default), it is read from
-                       g(r), which can underestimate; set it to a known/measured
-                       domain radius (e.g. ~100 nm for 200 nm domains).
+        noise_fraction:explicit noise fraction in [0, 1). If None (default), it is
+                       estimated with noise_method. Set it to override when you
+                       want to dial the background up or down.
+        domain_scale:  None (default) = split the RDF into burst and nanodomain
+                       parts and read the domain scale off the nanodomain part
+                       (see "Three levels" above). A number (nm) = the earlier
+                       behaviour: everything in the RDF out to that radius is "the
+                       domain", sampled without the pair-to-centre correction.
         seed_placement:how domain centres are arranged.
                        "thomas" (default): Neyman-Scott cluster process fit to the
                           inter-domain g(r) (fit_thomas_parameters), reproducing
@@ -643,14 +808,29 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
                        add_noise_locs draw from the global np.random state, so
                        also call np.random.seed(...) for a repeatable nucleus.
         verbose:       print a short summary of the fitted parameters
+        noise_method:  how f_noise is estimated when noise_fraction is None.
+                       "local_density" (default): match the local-density
+                          distribution by simulation (see above).
+                       "pcf": the earlier estimate_noise_fraction_from_pcf. Its
+                          noise-free reference is built from the same RDF integral
+                          the real g(r) is then compared with, so it measures how
+                          the two curves differ in shape, not the background; it
+                          returned 0 for H3K27ac. Kept only to reproduce old runs.
+        noise_grid:    candidate noise fractions for "local_density" (default
+                       0 to 0.8 in steps of 0.1; a finer grid is not resolved)
+        noise_count_radius: radius in nm of the local-density neighbourhood
+                       (default: the domain scale; 30-250 nm gave the same answer)
+        noise_replicates: simulations per candidate for "local_density"
 
     Returns:
         domains_df: DataFrame [x, y, z, cluster_label] — domains only, no noise
         noisy_df:   DataFrame [x, y, z, cluster_label] — domains + noise (noise label -1)
         info:       dict of measured/derived parameters, seeds, the fitted noise
-                    fractions (f_noise, f_noise_from_g, f_noise_heuristic), and the
-                    pair-correlation curves pcf_real, pcf_domains, pcf_noisy,
-                    pcf_reference. Compare pcf_noisy against pcf_real to judge noise.
+                    fractions (f_noise, f_noise_local_density, f_noise_from_g,
+                    f_noise_heuristic), noise_fit (noise_fractions, cost = mean
+                    distance, cost_sem, plausible_range, and the real / best-fit /
+                    no-noise local-density samples), and the pair-correlation
+                    curves pcf_real, pcf_domains, pcf_noisy, pcf_reference.
     """
     rng = np.random.default_rng() if rng is None else rng
     n_nucleolar_px = 0 if nucleoli is None else int(np.count_nonzero(np.asarray(nucleoli) & (contour_bands >= 0)))
@@ -669,44 +849,81 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     # Density-independent inter-domain measurement (for arrangement + validation).
     pcf_real = measure_pair_correlation(df, mask, x_min, y_min, r_max=sdis, dr=2 * step, px_size=px_size)
 
-    # Domain scale: the radius where the pair correlation returns to ~1, i.e. the
-    # separation beyond which localizations are no longer clustered — roughly the
-    # domain size. The g(r) first-crossing estimate is fragile (noisy finite
-    # difference, can latch onto an early dip); pass domain_scale to set it directly
-    # from a known/robustly-measured domain radius.
-    n_domains_g, kappa, r_domain = estimate_n_domains_from_g(pcf_real, r_domain=domain_scale)
+    g_fit = None
+    rdf_burst = None
+    burst_size = None
+    pcf_seed = pcf_real          # what the Thomas process for the nanodomain centres is fitted to
+    r_seed_max = sdis
+    radial_scale_arg, radial_scale = radial_scale, 1.0
+    if domain_scale is None:
+        # Split the RDF between the burst and nanodomain scales in proportion to the fitted g(r) excess
+        # (see "Three levels" in the docstring). The RDF had the mean of its outermost 10% of bins
+        # subtracted, so the same is taken off the nanodomain component.
+        g_fit = fit_two_scale_g(pcf_real, r_max=sdis)
+        r_mid = (np.arange(len(rdf)) + 0.5) * step
+        compact = g_fit["a_domain"] * np.exp(-r_mid ** 2 / (4.0 * g_fit["sigma_domain"] ** 2))
+        broad = g_fit["a_meso"] * np.exp(-r_mid ** 2 / (4.0 * g_fit["sigma_meso"] ** 2))
+        broad = np.clip(broad - broad[-max(1, len(rdf) // 10):].mean(), 0.0, None)
+        share = broad / np.maximum(compact + broad, 1e-12)
+        rdf_dom = rdf * share
+        rdf_burst = rdf * (1.0 - share)
+        ring = np.pi * step ** 2 * (2 * np.arange(len(rdf)) + 1)
+        cum = np.cumsum(rdf_dom * ring)
+        if cum[-1] <= 0:
+            raise ValueError("The RDF has no nanodomain-scale component to build domains from; pass domain_scale.")
+        domain_bins = int(np.searchsorted(cum, 0.95 * cum[-1])) + 1
+        rdf_dom[domain_bins:] = 0.0
+        r_domain_pairs = float(domain_bins * step)   # 95% of same-nanodomain PAIR distances are shorter than this
+        radial_scale = 1.0 / np.sqrt(2.0)
+        r_domain = r_domain_pairs * radial_scale     # ... and 95% of a nanodomain's localizations are within this of its centre
+        burst_size = float(np.sum(rdf_burst * ring))
+        if burst_size < 0.2:                          # no burst level worth modelling
+            rdf_dom, rdf_burst, burst_size = rdf_dom + rdf_burst * (np.arange(len(rdf)) < domain_bins), None, None
+        n_domains_g, kappa, _ = estimate_n_domains_from_g(pcf_real, r_domain=r_domain_pairs)
 
-    # Within-domain RDF: keep only bins inside the domain scale. Beyond r_domain the
-    # neighbour signal is inter-domain arrangement, not the domain's own profile;
-    # leaving it in lets the ring-area weighting in spawn_nanodomains inflate each
-    # domain to hundreds of nm (domains then merge and the noise estimate collapses).
-    domain_bins = max(1, int(round(r_domain / step)))
-    rdf_dom = rdf.copy()
-    rdf_dom[domain_bins:] = 0.0
+        # Arrangement of the nanodomain centres: what g(r) has left beyond the nanodomain scale, measured
+        # further out than the RDF goes (on a subsample: g(r) does not depend on the labelling density).
+        r_seed_max = 1500.0
+        sub = df if len(df) <= 30000 else df.sample(30000, random_state=int(rng.integers(2 ** 31)))
+        pcf_long = measure_pair_correlation(sub, mask, x_min, y_min, r_max=r_seed_max, dr=50.0, px_size=px_size)
+        r_long = pcf_long["r"] - 25.0
+        fitted = (g_fit["a_domain"] * np.exp(-r_long ** 2 / (4.0 * g_fit["sigma_domain"] ** 2))
+                  + g_fit["a_meso"] * np.exp(-r_long ** 2 / (4.0 * g_fit["sigma_meso"] ** 2)))
+        pcf_seed = dict(pcf_long, g=pcf_long["g"] - fitted)
+    else:
+        # Earlier behaviour: everything inside the hand-set domain scale is the domain. Beyond r_domain the
+        # neighbour signal is inter-domain arrangement; leaving it in lets the ring-area weighting in
+        # spawn_nanodomains inflate each domain to hundreds of nm.
+        n_domains_g, kappa, r_domain = estimate_n_domains_from_g(pcf_real, r_domain=domain_scale)
+        r_domain_pairs = r_domain
+        domain_bins = max(1, int(round(r_domain / step)))
+        rdf_dom = rdf.copy()
+        rdf_dom[domain_bins:] = 0.0
+    if radial_scale_arg is not None:
+        radial_scale = float(radial_scale_arg)
+    spawn_kw = dict(rdf=rdf_dom, adf=adf, step=step, radial_scale=radial_scale, **spawn_mask)
 
-    # Localizations per domain from the within-domain RDF integral. Domain count =
-    # total domain localizations / per-domain localizations; both scale with
-    # labelling density so the count is density-independent (no DBSCAN).
-    n_locs = max(extract_n_locs_from_rdf(rdf_dom, step=step), 1.0)
+    # Mean excess neighbours per localization, from the within-domain RDF integral.
+    # This is phi * mu (domain fraction x localizations per domain), not mu itself:
+    # see "Domain and background accounting" in the docstring.
+    n_excess = max(extract_n_locs_from_rdf(rdf_dom, step=step), 1.0)
+    n_real = len(df)
 
-    # Reference: a noise-free domain field built from ALL localizations (domain
-    # fraction 1). Its pair correlation is the pure-domain g(r) used to read the
-    # noise fraction off the real data via the superposition scaling.
-    n_ref = max(1, int(round(len(df) / n_locs)))
-    ref_seeds = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
-                                    x_min, y_min, n_seeds=n_ref, px_size=px_size, rng=rng)
-    ref_domains = spawn_nanodomains(ref_seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step, **spawn_mask)
-    pcf_ref = measure_pair_correlation(ref_domains, mask, x_min, y_min,
-                                       r_max=sdis, dr=2 * step, px_size=px_size)
-
-    # Noise fraction: g(r)-based (density-independent) by default; the local-density
-    # heuristic is kept for comparison. An explicit noise_fraction overrides both.
-    f_noise_g = estimate_noise_fraction_from_pcf(pcf_real, pcf_ref, r_fit_max=r_domain)
+    # Reference for the legacy "pcf" noise estimate (hand-set domain scale only; reported for comparison):
+    # a noise-free domain field built from ALL localizations.
+    pcf_ref, f_noise_g = None, None
+    if domain_scale is not None:
+        n_ref = max(1, int(round(n_real / n_excess)))
+        ref_seeds = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
+                                        x_min, y_min, n_seeds=n_ref, px_size=px_size, rng=rng)
+        ref_domains = spawn_nanodomains(ref_seeds, n_locs=n_excess, **spawn_kw)
+        pcf_ref = measure_pair_correlation(ref_domains, mask, x_min, y_min,
+                                           r_max=sdis, dr=2 * step, px_size=px_size)
+        f_noise_g = estimate_noise_fraction_from_pcf(pcf_real, pcf_ref, r_fit_max=r_domain_pairs)
+    elif noise_fraction is None and noise_method == "pcf":
+        raise ValueError("noise_method='pcf' needs a hand-set domain_scale")
     f_noise_heuristic = estimate_noise_fraction(df, contour_bands, x_min, y_min,
                                                 rdf=rdf, step=step, bin_size=px_size, verbose=False)
-    f_noise = noise_fraction if noise_fraction is not None else f_noise_g
-
-    n_domains = max(1, int(round((1.0 - f_noise) * len(df) / n_locs)))
 
     # Read a hard-core spacing from a dispersion trough in L(r) - r beyond the
     # domain scale (L - r < 0 means regularity). Used only in inhibition mode.
@@ -717,34 +934,6 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
         if np.any(beyond) and np.nanmin(Lr[beyond]) < 0:
             min_dist = float(pcf_real["r"][beyond][np.nanargmin(Lr[beyond])])
 
-    # Seed placement.
-    #   "thomas":     Neyman-Scott cluster process fit to the inter-domain g(r),
-    #                 reproducing domain-of-domains clustering (falls back to Poisson
-    #                 if no clustered signal is found).
-    #   "inhibition": radial placement with a hard-core spacing from L(r) - r.
-    #   "poisson":    independent radial placement.
-    kappa_p = sigma = None
-    placement_used = seed_placement
-    if seed_placement == "thomas":
-        kappa_p, sigma, ok = fit_thomas_parameters(pcf_real, r_domain, f_noise, r_max_fit=sdis)
-        if ok:
-            seeds = place_seeds_thomas(contour_bands, profile, z_by_band, global_z,
-                                       x_min, y_min, n_seeds=n_domains,
-                                       kappa_p=kappa_p, sigma=sigma, px_size=px_size, rng=rng)
-        else:
-            placement_used = "poisson (thomas fit failed)"
-            seeds = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
-                                        x_min, y_min, n_seeds=n_domains, px_size=px_size, rng=rng)
-    else:
-        seeds = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
-                                    x_min, y_min, n_seeds=n_domains,
-                                    min_dist=(min_dist if seed_placement == "inhibition" else None),
-                                    px_size=px_size, rng=rng)
-    if len(seeds) == 0:
-        raise ValueError("Seed placement produced no seeds; check the radial profile.")
-
-    domains_df = spawn_nanodomains(seeds, rdf=rdf_dom, adf=adf, n_locs=n_locs, step=step, **spawn_mask)
-
     if noise_mode == "uniform":
         noise_weights = None
     elif noise_mode == "profile":
@@ -752,9 +941,100 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     else:  # "support"
         noise_weights = (profile > 0).astype(float)
 
-    n_noise = int(f_noise * len(df))
-    noise_df = add_noise_locs(n_noise, contour_bands, df["z [nm]"].values,
-                              x_min, y_min, px_size=px_size, band_weights=noise_weights)
+    def build(f):
+        """The simulated nucleus for noise fraction f (domains, background and how the seeds were placed)."""
+        phi = 1.0 - f
+        mu = n_excess / phi                                   # localizations per domain
+        n_dom = max(1, int(round(phi * n_real / mu)))
+        # Seed placement.
+        #   "thomas":     Neyman-Scott cluster process fit to the inter-domain g(r),
+        #                 reproducing domain-of-domains clustering (falls back to Poisson
+        #                 if no clustered signal is found).
+        #   "inhibition": radial placement with a hard-core spacing from L(r) - r.
+        #   "poisson":    independent radial placement.
+        kp = sg = None
+        used = seed_placement
+        if seed_placement == "thomas":
+            kp, sg, ok = fit_thomas_parameters(pcf_seed, r_domain_pairs, f, r_max_fit=r_seed_max)
+            if ok:
+                sd = place_seeds_thomas(contour_bands, profile, z_by_band, global_z, x_min, y_min, n_seeds=n_dom,
+                                        kappa_p=kp, sigma=sg, px_size=px_size, rng=rng)
+            else:
+                used = "poisson (thomas fit failed)"
+                sd = place_seeds_matched(contour_bands, profile, z_by_band, global_z,
+                                         x_min, y_min, n_seeds=n_dom, px_size=px_size, rng=rng)
+        else:
+            sd = place_seeds_matched(contour_bands, profile, z_by_band, global_z, x_min, y_min, n_seeds=n_dom,
+                                     min_dist=(min_dist if seed_placement == "inhibition" else None),
+                                     px_size=px_size, rng=rng)
+        if len(sd) == 0:
+            raise ValueError("Seed placement produced no seeds; check the radial profile.")
+        if burst_size is None:
+            dom = spawn_nanodomains(sd, n_locs=mu, **spawn_kw)
+            noise = add_noise_locs(int(f * n_real), contour_bands, df["z [nm]"].values,
+                                   x_min, y_min, px_size=px_size, band_weights=noise_weights)
+        else:
+            dom = spawn_nanodomains_bursts(sd, rdf_dom, rdf_burst, adf, n_locs=mu, burst_size=burst_size, step=step,
+                                           radial_scale=radial_scale, **spawn_mask)
+            # background: uniformly placed bursts (a lone labelled histone blinks as often as one in a nanodomain)
+            centres = add_noise_locs(int(round(f * n_real / burst_size)), contour_bands, df["z [nm]"].values,
+                                     x_min, y_min, px_size=px_size, band_weights=noise_weights)
+            c_xy = np.repeat(centres[["x [nm]", "y [nm]"]].to_numpy(), np.random.poisson(burst_size, size=len(centres)),
+                             axis=0)
+            xy, _ = _scatter_from_rdf(c_xy, rdf_burst, step, radial_scale, mask=mask, x_min=x_min, y_min=y_min,
+                                      px_size=px_size)
+            noise = pd.DataFrame({"x [nm]": xy[:, 0], "y [nm]": xy[:, 1],
+                                  "z [nm]": np.random.choice(df["z [nm]"].to_numpy(dtype=float), size=len(xy)),
+                                  "cluster_label": -1.0})
+        return {"domains": dom, "noise": noise, "seeds": sd, "n_domains": n_dom, "n_locs": mu,
+                "kappa_p": kp, "sigma": sg, "placement": used}
+
+    # Noise fraction. g(r) cannot give it (it only fixes n_excess = phi * mu), so by default it is the
+    # candidate whose simulated nucleus has the real nucleus's distribution of local density.
+    noise_fit = None
+    f_noise_ld = None
+    if noise_method not in ("local_density", "pcf"):
+        raise ValueError(f"noise_method must be 'local_density' or 'pcf', not {noise_method!r}")
+    if noise_fraction is None and noise_method == "local_density":
+        from scipy.stats import wasserstein_distance
+        radius = float(r_domain if noise_count_radius is None else noise_count_radius)
+        sample = dict(binary_mask=mask, x_min=x_min, y_min=y_min, radius=radius, px_size=px_size)
+        real_ld = local_density_sample(df, rng=rng, **sample)
+
+        def cost(f):
+            b = build(f)
+            sim_ld = local_density_sample(pd.concat([b["domains"], b["noise"]], ignore_index=True), rng=rng, **sample)
+            return float(wasserstein_distance(real_ld, sim_ld)), sim_ld
+
+        fs = np.arange(0.0, 0.81, 0.1) if noise_grid is None else np.sort(np.asarray(noise_grid, dtype=float))
+        n_rep = max(1, int(noise_replicates))
+        all_costs = np.empty((n_rep, len(fs)))
+        samples = {}
+        for k, f in enumerate(fs):
+            for r in range(n_rep):
+                all_costs[r, k], sim_ld = cost(float(f))
+                samples.setdefault(k, sim_ld)
+        costs = all_costs.mean(axis=0)
+        # one pooled standard error: the replicate scatter is about the same for every candidate
+        sem = float(np.sqrt(all_costs.var(axis=0, ddof=1).mean() / n_rep)) if n_rep > 1 else np.nan
+        best = int(np.argmin(costs))
+        f_noise_ld = float(fs[best])
+        close = fs[costs <= costs[best] + 2 * sem] if n_rep > 1 else fs[[best]]
+        noise_fit = {"noise_fractions": fs, "cost": costs, "cost_sem": sem, "cost_replicates": all_costs,
+                     "plausible_range": (float(close.min()), float(close.max())), "radius_nm": radius,
+                     "real": real_ld, "best": samples[best], "no_noise": samples[0]}
+
+    if noise_fraction is not None:
+        f_noise = float(noise_fraction)
+    else:
+        f_noise = f_noise_ld if noise_method == "local_density" else f_noise_g
+    f_noise = min(max(f_noise, 0.0), 0.95)
+
+    final = build(f_noise)
+    domains_df, noise_df, seeds = final["domains"], final["noise"], final["seeds"]
+    n_domains, n_locs, kappa_p, sigma, placement_used = (final[k] for k in
+                                                         ("n_domains", "n_locs", "kappa_p", "sigma", "placement"))
+    n_noise = len(noise_df)
     noisy_df = pd.concat([domains_df, noise_df], ignore_index=True)
 
     # Validate: pair correlation of the domain-only and the full (noisy) simulation.
@@ -770,14 +1050,27 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
         "n_seeds_placed": len(seeds),
         "kappa": kappa,
         "r_domain_nm": r_domain,
+        "r_domain_pairs_nm": r_domain_pairs,
+        "domain_scale_source": "hand-set" if domain_scale is not None else "within-domain RDF",
+        "g_fit": g_fit,
+        "sigma_burst_fit_nm": None if g_fit is None else g_fit["sigma_domain"],
+        "sigma_domain_fit_nm": None if g_fit is None else g_fit["sigma_meso"],
+        "burst_size": burst_size,
+        "rdf": rdf, "rdf_domain": rdf_dom, "rdf_burst": rdf_burst, "adf": adf, "pcf_seed": pcf_seed,
         "min_dist_nm": min_dist,
         "placement": placement_used,
         "thomas_kappa_p": kappa_p,
         "thomas_sigma_nm": sigma,
         "f_noise": f_noise,
+        "f_noise_method": "override" if noise_fraction is not None else noise_method,
+        "f_noise_local_density": f_noise_ld,
         "f_noise_from_g": f_noise_g,
         "f_noise_heuristic": f_noise_heuristic,
+        "noise_fit": noise_fit,
+        "f_noise_low": None if noise_fit is None else noise_fit["plausible_range"][0],
+        "f_noise_high": None if noise_fit is None else noise_fit["plausible_range"][1],
         "n_locs_per_domain": n_locs,
+        "n_excess_neighbours": n_excess,
         "seeds": seeds,
         "n_real": len(df),
         "n_domain_locs": len(domains_df),
@@ -792,14 +1085,19 @@ def generate_nucleus(df, contour_bands, x_min, y_min, min_samples=8, sdis=500,
     }
 
     if verbose:
-        src = "override" if noise_fraction is not None else "g(r)"
+        src = "override" if noise_fraction is not None else noise_method
         thomas = f" | thomas sigma={sigma:.0f} nm, parents~{int(round(kappa_p*float(mask.sum())*px_size**2))}" if sigma else ""
         if nucleoli is not None:
             print(f"  nucleoli excluded: {n_nucleolar_px * px_size ** 2 / 1e6:.1f} um^2 "
                   f"({n_nucleolar_px / max(n_nucleolar_px + mask.sum(), 1):.1%} of the nucleus)")
         print(f"  domains (locs/domain ratio): {n_domains}  | g(r) cross-check: {n_domains_g}  | domain scale ~{r_domain:.0f} nm")
         print(f"  seed placement: {placement_used}  | seeds placed: {len(seeds)}{thomas}")
-        print(f"  noise fraction: {f_noise:.2f} ({src})  | g(r): {f_noise_g:.2f}  heuristic: {f_noise_heuristic:.2f}")
+        ld = "n/a" if f_noise_ld is None else (f"{f_noise_ld:.2f} (plausible {noise_fit['plausible_range'][0]:.1f}-"
+                                                f"{noise_fit['plausible_range'][1]:.1f})")
+        legacy = "n/a" if f_noise_g is None else f"{f_noise_g:.2f}"
+        bursts = "" if burst_size is None else f", in bursts of {burst_size:.1f}"
+        print(f"  noise fraction: {f_noise:.2f} ({src})  | local density: {ld}  legacy g(r): {legacy}  "
+              f"heuristic: {f_noise_heuristic:.2f}  | {n_locs:.0f} locs/domain ({n_excess:.0f} excess neighbours){bursts}")
         print(f"  real locs: {len(df):,} | domain-only: {len(domains_df):,} | with noise: {len(noisy_df):,}")
 
     return domains_df, noisy_df, info

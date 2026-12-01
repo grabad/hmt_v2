@@ -75,7 +75,8 @@ def fit_frame_to_points(x_nm, y_nm, pixel_size_nm, margin_nm=300.0):
     system so its minimum (inclusive of margin) lands at pixel (0, 0).
 
     render_photon_frame/render_stack_to_tiff take x_nm/y_nm as already
-    frame-relative (pixel (0, 0) == nm (0, 0)) with no offset concept of
+    frame-relative (nm (0, 0) == the top-left corner of pixel (0, 0), see
+    _pixel_integrated_axis_profile) with no offset concept of
     their own -- config-N.txt's coordinates are centered on an arbitrary
     origin (frequently not at zero, and often negative), so this offset
     must be applied to every coordinate column that shares that
@@ -137,14 +138,22 @@ def astigmatic_sigma_nm(z_nm, config):
 def _pixel_integrated_axis_profile(pix_coords, center_px, sigma_px):
     """
     1D Gaussian centered at center_px integrated over each listed pixel's
-    [i-0.5, i+0.5) extent (erf-difference form). One axis of the separable
-    2D PSF -- shared by the spatial PSF below and by the first-order
-    renderer in spectral.py, which convolves this x-profile with a dye's
-    dispersed emission spectrum.
+    [i, i+1) extent (erf-difference form). One axis of the separable 2D
+    PSF -- shared by the spatial PSF below and by the first-order renderer
+    in spectral.py, which convolves this x-profile with a dye's dispersed
+    emission spectrum.
+
+    Coordinate convention: pixel i covers [i, i+1) * pixel_size_nm, so nm
+    (0, 0) is the top-left CORNER of the image and pixel i's centre is at
+    (i + 0.5) px. This is the convention ThunderSTORM reports localizations
+    in, and the one fit_frame_to_points sizes the frame by, so the saved
+    ground-truth x/y compare directly with a fit of the stack. (This
+    function used to integrate [i-0.5, i+0.5), which put every rendered spot
+    half a pixel -- 50 nm at 100 nm pixels -- up and left of its ground truth.)
     """
     sigma_px = max(sigma_px, 1e-3)
-    edges_lo = pix_coords - 0.5
-    edges_hi = pix_coords + 0.5
+    edges_lo = pix_coords
+    edges_hi = pix_coords + 1.0
     return 0.5 * (
         erf((edges_hi - center_px) / (np.sqrt(2) * sigma_px))
         - erf((edges_lo - center_px) / (np.sqrt(2) * sigma_px))

@@ -37,6 +37,16 @@ class LabelingConfig:
         int                    -> a fixed requested count
         ("poisson", lam)       -> Poisson(lam), clipped to max_count_per_parent
         ("binomial", n, p)     -> Binomial(n, p), clipped to max_count_per_parent
+
+    exclusion_radius_nm is the closest any placed molecule may sit to a
+    monomer or an antibody other than the one it is attached to.
+    dye_exclusion_radius_nm is the closest two DYES may sit to each other.
+    It is separate, and much smaller, because a dye is a ~1 nm molecule and
+    several of them are conjugated to one antibody: two dyes 3 nm from the
+    same secondary are at most 6 nm apart, so holding them to the 5 nm
+    antibody radius rejected most second dyes on an antibody and capped the
+    realized degree of labeling near 1 whatever was requested (measured:
+    1.27 dyes per secondary for a requested Poisson mean of 2.0).
     """
     labeling_efficiency: float = 0.25
     primary_linker_length_nm: float = 10.0
@@ -48,6 +58,7 @@ class LabelingConfig:
     dye_offset_length_nm: float = 3.0
     dye_offset_jitter_nm: float = 1.0
     exclusion_radius_nm: float = 5.0
+    dye_exclusion_radius_nm: float = 1.0
     max_resample_rounds: int = 6
     max_count_per_parent: int = 8
 
@@ -90,7 +101,7 @@ def _sample_counts(spec, n, rng, max_count):
 
 
 def _place_with_steric_rejection(anchor_xyz, parent_id, sample_length_fn, exclusion_radius,
-                                  reference_trees, rng, max_rounds=6):
+                                  reference_trees, rng, max_rounds=6, self_exclusion_radius=None):
     """
     Proposes one candidate offset point per row of anchor_xyz (the caller
     has already repeated each parent's anchor position once per
@@ -102,12 +113,14 @@ def _place_with_steric_rejection(anchor_xyz, parent_id, sample_length_fn, exclus
         linker shorter than exclusion_radius unsatisfiable (see the
         comment in the loop)
       - every other candidate in the same wave, via
-        `cKDTree(candidates).query_pairs(exclusion_radius)` and a greedy
-        keep-first thinning pass
+        `cKDTree(candidates).query_pairs(self_exclusion_radius)` and a
+        greedy keep-first thinning pass
 
-    So the guarantee this provides is: no two placed points are closer
-    than exclusion_radius, EXCEPT a child and its own parent, whose
-    separation is the sampled linker length by construction.
+    So the guarantee this provides is: no placed point is closer than
+    exclusion_radius to a reference point, EXCEPT a child and its own
+    parent, whose separation is the sampled linker length by construction;
+    and no two points placed by this call are closer than
+    self_exclusion_radius.
 
     Only the rejected subset is redrawn (fresh direction + length) each
     round, so the pending set shrinks geometrically and total cost stays
@@ -122,8 +135,9 @@ def _place_with_steric_rejection(anchor_xyz, parent_id, sample_length_fn, exclus
         parent_id:       (M,) id of the requesting parent per row
         sample_length_fn: callable(n, rng) -> (n,) linker lengths, called
                           each round on the current pending-subset size
-        exclusion_radius: applied uniformly to both reference-tree and
-                          intra-wave checks
+        exclusion_radius: minimum distance to any reference-tree point
+        self_exclusion_radius: minimum distance between two points placed
+                          by this call (default: exclusion_radius)
         reference_trees: list of prebuilt cKDTree (or None) instances;
                           entries with `tree.n == 0` are skipped
         rng:             np.random.Generator
@@ -141,6 +155,8 @@ def _place_with_steric_rejection(anchor_xyz, parent_id, sample_length_fn, exclus
                                  present for every parent_id in the input
                                  (0 if none of its requests survived)
     """
+    if self_exclusion_radius is None:
+        self_exclusion_radius = exclusion_radius
     n = len(anchor_xyz)
     pending = np.arange(n)
     accepted_xyz, accepted_parent, accepted_anchor = [], [], []
@@ -192,12 +208,12 @@ def _place_with_steric_rejection(anchor_xyz, parent_id, sample_length_fn, exclus
         if len(accepted_so_far) > 0:
             prev_tree = cKDTree(accepted_so_far)
             dist_prev, _ = prev_tree.query(candidates, k=1)
-            ok &= dist_prev >= exclusion_radius
+            ok &= dist_prev >= self_exclusion_radius
 
         ok_idx = np.nonzero(ok)[0]
         if len(ok_idx) > 1:
             wave_tree = cKDTree(candidates[ok_idx])
-            pairs = wave_tree.query_pairs(exclusion_radius, output_type="ndarray")
+            pairs = wave_tree.query_pairs(self_exclusion_radius, output_type="ndarray")
             if len(pairs):
                 rejected_local = np.zeros(len(ok_idx), dtype=bool)
                 for a, b in pairs:
@@ -343,8 +359,9 @@ def place_fluorophores(secondaries_df, primaries_df, monomers_df, config, rng=No
     """
     Requests `n_dye_per_secondary` fluorophores per secondary (the
     degree-of-labeling knob), offset by `dye_offset_length_nm` (+
-    jitter), rejected against the monomer backbone, every primary, every
-    secondary, and every other fluorophore in the same wave.
+    jitter), rejected against the monomer backbone, every primary and every
+    secondary other than its own (exclusion_radius_nm), and every other
+    fluorophore (dye_exclusion_radius_nm).
 
     Args:
         secondaries_df: output of place_secondaries
@@ -381,7 +398,7 @@ def place_fluorophores(secondaries_df, primaries_df, monomers_df, config, rng=No
     accepted_xyz, accepted_parent, accepted_anchor, realized_n = _place_with_steric_rejection(
         anchor_xyz, parent_id, length_fn, config.exclusion_radius_nm,
         reference_trees=[backbone_tree, primaries_tree, secondaries_tree], rng=rng,
-        max_rounds=config.max_resample_rounds,
+        max_rounds=config.max_resample_rounds, self_exclusion_radius=config.dye_exclusion_radius_nm,
     )
 
     requested_by_secondary = pd.Series(requested, index=secondary_ids)

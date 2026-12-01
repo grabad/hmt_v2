@@ -39,7 +39,10 @@ python drivers/03_cluster.py --cells k27_k27_thaw009 --overwrite   # redo one ce
 ```
 Every step skips cells whose outputs already exist unless you pass `--overwrite`.
 
-Before step 02, choose `DOMAIN_SCALE_NM` (the simulated domains' cutoff radius) with
+`DOMAIN_SCALE_NM` is `None` by default: step 02 then splits the RDF into its burst (~30 nm) and
+nanodomain (~100 nm) scales, builds nanodomains from the nanodomain part with their localizations in
+bursts, and reads the domain scale off the data. The background fraction is fitted too
+(`NOISE_FRACTION = None`). To hand-set a cutoff radius instead (the earlier model), compare values with
 `sweep_domain_scale.py`. For each candidate scale it rebuilds the calibration cell's simulated nucleus
 and reports how many ground-truth domains overlap their neighbour and how well DBSCAN recovers them.
 It then suggests a scale per mark (a few minutes per scale and mark):
@@ -50,6 +53,25 @@ python drivers/sweep_domain_scale.py --channels me3 --scales 80 120 160
 ```
 Step 02 is slow. Its cost is roughly (#density fractions x #min_samples x ~30
 DBSCAN runs) per mark per calibration.
+
+## Simulated sSMLM movies from SR-EV (`srev_movie.py`)
+Not part of steps 01–05: it makes test data. It takes one SR-EV chromatin configuration, labels
+heterochromatin with AF647 and euchromatin with CF680 through primary and secondary antibodies,
+blinks the dyes and renders both into one zeroth-order and one first-order stack, as
+`hmt_v1/Simulation/master2.m` did.
+
+```
+python drivers/srev_movie.py                                   # hmt_v1/Simulation/config-1.txt, 25 000 frames
+python drivers/srev_movie.py --config "sr-ev_raw/SRRW-.../config-7.txt.gz" --out srev_movies/a1p2_7
+python drivers/srev_movie.py --frames 2000 --active-per-frame 1
+```
+Output (default `srev_movies/<config name>/`): `spatial.tif` and `spectral.tif` (frame-aligned),
+`resolved_localizations_gt.parquet` (one row per blink: true x / y / z, dye, true spectral centroid),
+`run_config.json` (every parameter and the wavelength → pixel calibration), `calibration/` (an image
+pair to calibrate RainbowSTORM from), `channels/<me3|ac>/` (monomers → primaries → secondaries → dyes →
+blinks per channel) and `qc.png`. `--active-per-frame` sets how many dyes are on per frame (default
+0.5); a whole configuration is only ~1.3 µm across, so more than about one gives overlapping spectra.
+Coordinates in the tables are in nm from the top-left corner of the image, as ThunderSTORM reports them.
 
 ## Check before trusting results
 - `cells/<id>/qc_mask.png`: the mask should cover the whole nucleus. Fix bad

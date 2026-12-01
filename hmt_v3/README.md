@@ -165,11 +165,12 @@ Every function has a docstring with `Args:` / `Returns:` sections; use `help(...
 |---|---|
 | `extract_radial_density_profile` | Localizations per pixel in each contour band (periphery vs. interior enrichment) |
 | `extract_empirical_parameters` | Within-domain radial (RDF) and axial (ADF) neighbour distributions |
-| `extract_n_locs_from_rdf` | Expected localizations per domain from the RDF integral |
+| `extract_n_locs_from_rdf` | Mean excess neighbours per localization from the RDF integral (= domain fraction × localizations per domain) |
 | `estimate_noise_fraction` | Noise fraction from a local-density threshold (heuristic) |
+| `local_density_sample` | Relative local density around a sample of localizations; `generate_nucleus` matches its distribution to fit the noise fraction |
 | `measure_pair_correlation` | Edge-corrected Ripley's K, L(r) and g(r) of one channel inside the mask |
 | `estimate_n_domains_from_g` | Domain count and scale from g(r), assuming a Poisson-cluster model |
-| `estimate_noise_fraction_from_pcf` | Noise fraction from the g(r) excess relative to a noise-free reference |
+| `estimate_noise_fraction_from_pcf` | Legacy noise fraction from the g(r) excess relative to a noise-free reference (circular: returns ~0; kept to reproduce old runs) |
 | `fit_thomas_parameters` | Thomas-process parent intensity and spread from the inter-domain g(r) |
 | `calculate_geometric_gt_target` | Mean ground-truth domain diameter (2 × p75 radius) |
 | `measure_seed_spacing` | DBSCAN domain centres and nearest-neighbour spacing (density-dependent, kept for reference) |
@@ -268,8 +269,10 @@ Every function has a docstring with `Args:` / `Returns:` sections; use `help(...
 SR-EV simulation: chromatin polymer → antibody / dye labelling → blinking → rendered sSMLM
 movie (single channel, or a dual-dye spatial + spectral pair for RainbowSTORM). The
 orchestrators are `srev.pipeline.run_pipeline` and `srev.pipeline.run_multichannel_pipeline`;
-`legacy/notebooks/sr_ev_pipeline_demo.ipynb` walks through both. Each `srev` module opens with
-a docstring explaining its model and sources.
+`legacy/notebooks/sr_ev_pipeline_demo.ipynb` walks through both on a small patch, and
+`drivers/srev_movie.py` renders a whole configuration as a two-dye movie. Each `srev` module opens
+with a docstring explaining its model and sources. Table coordinates are in nm from the top-left
+corner of the rendered image (pixel i covers [i, i+1) × pixel size), as ThunderSTORM reports them.
 
 | Module | Contents |
 |---|---|
@@ -277,7 +280,7 @@ a docstring explaining its model and sources.
 | `compartments` | `compute_coordination_number`, `classify_compartments` (hetero- / euchromatin by coordination number) |
 | `domains` | `identify_packing_domains` (density image → domain centres → radii), plus its steps |
 | `labeling` | `LabelingConfig`, `label_monomers` (primary → secondary → fluorophore placement with steric rejection) |
-| `photophysics` | `PhotophysicsConfig`, `simulate_blinking` (per-fluorophore Markov chain) |
+| `photophysics` | `PhotophysicsConfig`, `simulate_blinking` (per-fluorophore Markov chain), `k_on_for_active_emitters` (on-rate for a target number of dyes on per frame) |
 | `render` | `CameraConfig`, `RenderConfig`, astigmatic PSF rendering, EMCCD noise, `render_stack_to_tiff` |
 | `spectral` | `DyeSpectrum`, `SpectralConfig`, dispersed first-order rendering, `render_dual_stack_to_tiff`, calibration-lamp pair, centroid check |
 | `ground_truth` | `resolved_localizations_gt`, `save_run` / `load_run`, `check_referential_integrity` |

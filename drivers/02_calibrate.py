@@ -4,10 +4,13 @@ Step 02 -- inverse Monte Carlo DBSCAN calibration (manuscript Fig. 4).
 For each calibration source (CALIBRATION_MODE: the densest cell of each
 condition, every cell, or the densest cell overall) and each mark:
   1. generate_nucleus: rebuild a simulated nucleus that matches the real one's
-     radial distribution, within-domain point distribution (RDF/ADF) and
-     inter-domain arrangement (g(r)/Ripley's L) -- with known per-localization
-     ground-truth domain labels. With EXCLUDE_NUCLEOLI the source cell's
-     nucleoli (step 01) are left empty in the simulation.
+     radial distribution, within-domain point distribution (RDF/ADF, split into
+     its burst and nanodomain scales unless DOMAIN_SCALE_NM is hand-set) and
+     inter-domain arrangement (g(r)) -- with known per-localization ground-truth
+     domain labels. The background fraction is fitted by matching the real
+     nucleus's local-density distribution (NOISE_FRACTION = None). With
+     EXCLUDE_NUCLEOLI the source cell's nucleoli (step 01) are left empty in
+     the simulation.
   2. crop a CROP_SIZE_NM square inside the nucleus whose density matches the
      simulated nucleus's mean density (so crop density and a real cell's
      locs/area are measured the same way; with EXCLUDE_NUCLEOLI the area is the
@@ -150,7 +153,7 @@ def plot_size_vs_density(table, r2, gt_diameter, channel, path):
 
 
 def calibrate_channel(cell, channel, out, rng_seed):
-    log(f"  [{channel}] generate_nucleus (domain_scale={C.DOMAIN_SCALE_NM[channel]}, "
+    log(f"  [{channel}] generate_nucleus (domain_scale={C.DOMAIN_SCALE_NM[channel] or 'from the RDF'}, "
         f"nucleoli {'excluded' if C.EXCLUDE_NUCLEOLI else 'filled'})")
     np.random.seed(rng_seed)  # spawn_nanodomains / add_noise_locs draw from NumPy's global state, not rng
     _, sim_df, info = hmt.simulate.generate_nucleus(
@@ -172,7 +175,7 @@ def calibrate_channel(cell, channel, out, rng_seed):
     log(f"  [{channel}] crop {bounds[1] - bounds[0]:.0f} nm square: {len(crop_df):,} locs, "
         f"{len(crop_df) / area_nm2 * 1e6:.0f} locs/um^2 (nucleus mean {len(sim_df) / nucleus_area * 1e6:.0f})")
 
-    packing = hmt.calibrate.diagnose_domain_packing(crop_df, domain_scale=C.DOMAIN_SCALE_NM[channel], use_z=C.USE_Z)
+    packing = hmt.calibrate.diagnose_domain_packing(crop_df, domain_scale=info["r_domain_nm"], use_z=C.USE_Z)
     log(f"  [{channel}] {packing['n_domains']} GT domains in crop, "
         f"{packing['frac_overlapping']:.0%} overlap their nearest neighbour")
 
@@ -201,7 +204,8 @@ def calibrate_channel(cell, channel, out, rng_seed):
         "density_fractions": C.DENSITY_FRACTIONS,
         "min_samples_range": list(C.MIN_SAMPLES_RANGE),
         "generate_nucleus": {k: v for k, v in info.items() if np.isscalar(v) or v is None},
-        "domain_scale_nm": C.DOMAIN_SCALE_NM[channel],
+        "domain_scale_nm": info["r_domain_nm"],            # hand-set, or read from the RDF (DOMAIN_SCALE_NM None)
+        "domain_scale_setting": C.DOMAIN_SCALE_NM[channel],
         "gt_frac_domains_overlapping": packing["frac_overlapping"],
         "converged": n_fit >= 2,
     })

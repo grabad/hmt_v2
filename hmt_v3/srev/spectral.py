@@ -698,7 +698,8 @@ def measure_spectral_centroids(spectral_tiff_path, frames, x_nm, y_nm, camera_co
             if total <= 0:
                 continue
             cols = np.arange(c0, c1, dtype=float)
-            lam = offset_px_to_wavelength(cols - x_px[i], spectral_config)
+            # column c covers [c, c+1) px, so its centre is at c + 0.5 (render's pixel convention)
+            lam = offset_px_to_wavelength(cols + 0.5 - x_px[i], spectral_config)
             centroid[i] = float((lam * spectrum).sum() / total)
             integrated[i] = float(total)
 

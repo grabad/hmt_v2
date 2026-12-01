@@ -43,6 +43,44 @@ class PhotophysicsConfig:
     n_frames: int = 10000
 
 
+def k_on_for_active_emitters(n_fluorophores, active_per_frame, config):
+    """
+    The k_on_per_ms at which, on average, `active_per_frame` of
+    `n_fluorophores` are On in any one frame -- the knob that sets whether a
+    movie is sparse enough to localize. A whole SR-EV configuration carries
+    ~10^5 dyes inside ~1.3 um, so PhotophysicsConfig's default k_on (meant
+    for a small patch) would switch tens of them on in every frame.
+
+    Two-state steady state of simulate_blinking's chain (Off -> On with
+    p_on per frame, On -> not-On with p_leave per frame):
+        fraction on = p_on / (p_on + p_leave)
+    Bleaching is ignored, so the realized mean falls below the target as
+    dyes bleach: by the fraction of dyes that complete
+    (k_off + k_bleach) / k_bleach blinks within the movie, which is
+    negligible at SMLM sparsity (well under one blink per dye).
+
+    Args:
+        n_fluorophores:   number of dyes that will be blinked together (sum
+                          over channels for a multichannel run)
+        active_per_frame: target mean number On per frame (all channels)
+        config:           PhotophysicsConfig (k_off, k_bleach, frame time)
+
+    Returns:
+        float: k_on in ms^-1; pass it as PhotophysicsConfig.k_on_per_ms
+    """
+    if n_fluorophores <= 0:
+        raise ValueError("k_on_for_active_emitters needs at least one fluorophore")
+    fraction_on = active_per_frame / n_fluorophores
+    if not 0 < fraction_on < 1:
+        raise ValueError(f"active_per_frame must be between 0 and n_fluorophores, got {active_per_frame}")
+    k_leave = config.k_off_per_ms + config.k_bleach_per_ms
+    p_leave = 1.0 - np.exp(-k_leave * config.frame_time_ms)
+    p_on = fraction_on * p_leave / (1.0 - fraction_on)
+    if p_on >= 1:
+        raise ValueError("target is unreachable: more emitters On than the off-rate allows")
+    return float(-np.log1p(-p_on) / config.frame_time_ms)
+
+
 def simulate_blinking(fluorophores_df, config, rng=None):
     """
     Steps the Markov chain across config.n_frames for every fluorophore in

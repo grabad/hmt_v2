@@ -78,11 +78,19 @@ CALIBRATION_MODE = "per_condition"
 
 USE_Z = True  # cluster in 3D (XYZ); must be the same in calibration and clustering
 
-# generate_nucleus knobs. domain_scale is the within-domain cutoff radius (nm);
-# None lets generate_nucleus read it off g(r). Choose it with sweep_domain_scale.py:
-# at 200 / 250 nm, 96-100% of the simulated domains overlapped their neighbour (Oct 2026 run).
-DOMAIN_SCALE_NM = {"me3": 200.0, "ac": 250.0}
-NOISE_FRACTION = {"me3": None, "ac": None}  # None = estimate from g(r)
+# generate_nucleus knobs.
+# Domain scale. None = read it from the data: the RDF is split into a burst part (one labelled target
+# detected several times, ~30 nm) and a nanodomain part (~100 nm), nanodomains are built from the
+# nanodomain part and their localizations placed in bursts, and the domain scale is the radius holding
+# 95% of a nanodomain's localizations (see generate_nucleus, "Three levels").
+# A number (nm) = the earlier model: everything in the RDF out to that radius is one domain (the Oct
+# 2026 runs used {"me3": 200.0, "ac": 250.0}; that counts the nanodomain-scale clustering twice, and
+# gave H3K27ac no background). sweep_domain_scale.py compares hand-set values.
+DOMAIN_SCALE_NM = {"me3": None, "ac": None}
+# Fraction of localizations that are uniform background, not in any domain. None = fit it: the
+# value whose simulated nucleus has the real nucleus's local-density distribution (generate_nucleus,
+# noise_method="local_density"; g(r) alone cannot give it). A number fixes it.
+NOISE_FRACTION = {"me3": None, "ac": None}
 SEED_PLACEMENT = "thomas"  # "thomas" | "inhibition" | "poisson"
 # Treat the nucleoli (step 01) as empty space, not nucleoplasm, throughout:
 #   02  the source cell's nucleoli stay empty in the simulation (no domains, background or g(r)
